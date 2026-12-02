@@ -123,7 +123,7 @@ Developer binaries default to paths in their build checkout. The Ubuntu package 
 ## Next milestones
 
 - Authenticated live-engine integration testing with an explicit usage budget.
-- Verified Tauri build, native lifecycle cleanup, and installable Linux package.
+- Broader Ubuntu hardware, WebView, and input-method compatibility testing.
 - Long-history virtualization and finer-grained tool-result presentation.
 - Git worktree isolation before parallel runs within one project.
 
