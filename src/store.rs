@@ -31,6 +31,7 @@ pub struct Session {
     pub engine_session_id: Option<String>,
     pub engine_mode: Option<String>,
     pub model: Option<String>,
+    pub provider_id: Option<String>,
     pub draft: String,
     pub created_at: String,
 }
@@ -81,6 +82,20 @@ impl Store {
             c.execute("ALTER TABLE sessions ADD COLUMN model TEXT", [])
                 .map_err(err)?;
         }
+        let has_provider = {
+            let mut columns = c.prepare("PRAGMA table_info(sessions)").map_err(err)?;
+            columns
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)?
+                .iter()
+                .any(|name| name == "provider_id")
+        };
+        if !has_provider {
+            c.execute("ALTER TABLE sessions ADD COLUMN provider_id TEXT", [])
+                .map_err(err)?;
+        }
         Ok(Self(Arc::new(Mutex::new(c))))
     }
 
@@ -106,8 +121,8 @@ impl Store {
                 .query_map([], |r| Ok(Project{id:r.get(0)?,name:r.get(1)?,path:r.get(2)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
             let tasks = c.prepare("SELECT id,project_id,title,status FROM tasks ORDER BY rowid DESC").map_err(err)?
                 .query_map([], |r| Ok(Task{id:r.get(0)?,project_id:r.get(1)?,title:r.get(2)?,status:r.get(3)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
-            let sessions = c.prepare("SELECT id,task_id,status,engine_session_id,draft,created_at,engine_mode,model FROM sessions ORDER BY rowid DESC").map_err(err)?
-                .query_map([], |r| Ok(Session{id:r.get(0)?,task_id:r.get(1)?,status:r.get(2)?,engine_session_id:r.get(3)?,draft:r.get(4)?,created_at:r.get(5)?,engine_mode:r.get(6)?,model:r.get(7)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+            let sessions = c.prepare("SELECT id,task_id,status,engine_session_id,draft,created_at,engine_mode,model,provider_id FROM sessions ORDER BY rowid DESC").map_err(err)?
+                .query_map([], |r| Ok(Session{id:r.get(0)?,task_id:r.get(1)?,status:r.get(2)?,engine_session_id:r.get(3)?,draft:r.get(4)?,created_at:r.get(5)?,engine_mode:r.get(6)?,model:r.get(7)?,provider_id:r.get(8)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
             Ok(json!({"projects":projects,"tasks":tasks,"sessions":sessions}))
         }).await
     }
@@ -143,7 +158,7 @@ impl Store {
             tx.execute("INSERT INTO sessions(id,task_id) VALUES(?1,?2)",params![id,task.id]).map_err(err)?;
             let created: String = tx.query_row("SELECT created_at FROM sessions WHERE id=?1",[&id],|r|r.get(0)).map_err(err)?;
             tx.commit().map_err(err)?;
-            Ok(json!({"task":task,"session":Session{id,task_id:task.id,status:"idle".into(),engine_session_id:None,engine_mode:None,model:None,draft:String::new(),created_at:created}}))
+            Ok(json!({"task":task,"session":Session{id,task_id:task.id,status:"idle".into(),engine_session_id:None,engine_mode:None,model:None,provider_id:None,draft:String::new(),created_at:created}}))
         }).await
     }
 

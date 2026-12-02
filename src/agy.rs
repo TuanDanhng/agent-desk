@@ -613,6 +613,7 @@ for line in sys.stdin:
             token: std::sync::Arc::new("test".into()),
             bridge_path: PathBuf::new(),
             settings: crate::settings::Settings::load(dir.clone()).unwrap(),
+            providers: crate::providers::Providers::load(dir.clone()).unwrap(),
         };
         let project = app.store.project("/tmp".into()).await.unwrap();
         let task = app.store.task(project.id, "test".into()).await.unwrap();

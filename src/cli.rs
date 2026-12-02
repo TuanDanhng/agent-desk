@@ -551,6 +551,8 @@ printf '%s\n' '{"type":"result","is_error":true,"errors":["fake failure"]}'
             bridge_path: PathBuf::new(),
             settings: crate::settings::Settings::load(file.parent().unwrap().to_path_buf())
                 .unwrap(),
+            providers: crate::providers::Providers::load(file.parent().unwrap().to_path_buf())
+                .unwrap(),
         };
         let p = app.store.project("/tmp".into()).await.unwrap();
         let task = app.store.task(p.id, "test".into()).await.unwrap();

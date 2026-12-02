@@ -1,6 +1,8 @@
 mod agy;
 mod cli;
+mod codex;
 mod engine;
+mod providers;
 mod settings;
 mod store;
 
@@ -30,6 +32,7 @@ pub struct App {
     token: Arc<String>,
     bridge_path: PathBuf,
     settings: settings::Settings,
+    providers: providers::Providers,
 }
 #[derive(Debug)]
 struct Error(StatusCode, String);
@@ -78,6 +81,9 @@ fn router(app: App, ui: PathBuf) -> Router {
         .route("/health", get(health))
         .route("/cli/status", get(cli_status))
         .route("/agy/status", get(agy_status))
+        .route("/codex/status", get(codex_status))
+        .route("/providers", get(list_providers).post(save_provider))
+        .route("/providers/{id}", axum::routing::delete(remove_provider))
         .route("/models", get(models))
         .route("/state", get(state))
         .route("/settings", get(get_settings).put(save_settings))
@@ -107,6 +113,39 @@ async fn cli_status() -> Json<cli::Status> {
 async fn agy_status() -> Json<Value> {
     Json(agy::status().await)
 }
+async fn codex_status() -> Json<Value> {
+    Json(codex::status().await)
+}
+async fn list_providers(State(a): State<App>) -> Result<Json<Value>> {
+    let providers = a.providers.clone();
+    let profiles = tokio::task::spawn_blocking(move || providers.list())
+        .await
+        .map_err(|_| "Provider worker unavailable".to_string())??;
+    Ok(Json(json!({"providers":profiles,"protocol":"responses"})))
+}
+async fn save_provider(
+    State(a): State<App>,
+    Json(input): Json<providers::ProviderInput>,
+) -> Result<Json<providers::Provider>> {
+    let providers = a.providers.clone();
+    let profile = tokio::task::spawn_blocking(move || providers.save(input))
+        .await
+        .map_err(|_| "Provider worker unavailable".to_string())??;
+    tracing::info!(event="provider_updated",provider_id=%profile.id,"Provider profile updated; credentials omitted");
+    Ok(Json(profile))
+}
+async fn remove_provider(State(a): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
+    let providers = a.providers.clone();
+    tokio::task::spawn_blocking(move || providers.remove(&id))
+        .await
+        .map_err(|_| "Provider worker unavailable".to_string())??;
+    tracing::info!(
+        event = "provider_removed",
+        "Provider profile removed; credentials omitted"
+    );
+    Ok(Json(json!({"ok":true})))
+}
+
 #[derive(Deserialize)]
 struct ModelsQuery {
     engine: String,
@@ -119,6 +158,7 @@ async fn models(Query(query): Query<ModelsQuery>) -> Result<Json<Value>> {
                 json!({"models":[],"source":"cli","error":"Could not list Antigravity models. Verify agy installation and sign-in outside the app."}),
             )),
         },
+        "codex" | "provider" => Ok(Json(json!({"models":[],"source":"aliases","error":null}))),
         "cli" | "claude" => Ok(Json(
             json!({"models":[{"id":"opus","name":"Opus (alias)"},{"id":"sonnet","name":"Sonnet (alias)"},{"id":"haiku","name":"Haiku (alias)"}],"source":"aliases","error":null}),
         )),
@@ -251,6 +291,8 @@ struct SendInput {
     engine: String,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
 }
 async fn send(
     State(a): State<App>,
@@ -260,7 +302,7 @@ async fn send(
     if p.prompt.trim().is_empty() || p.prompt.len() > 100_000 {
         return Err("Prompt must contain 1–100000 bytes".to_string().into());
     }
-    if !["demo", "claude", "cli", "agy"].contains(&p.engine.as_str()) {
+    if !["demo", "claude", "cli", "agy", "codex", "provider"].contains(&p.engine.as_str()) {
         return Err("Unknown engine".to_string().into());
     }
     if let Some(model) = &p.model
@@ -272,7 +314,10 @@ async fn send(
                 .into(),
         );
     }
-    engine::start(a, id, p.prompt, p.engine, p.model).await?;
+    if p.engine == "provider" && p.provider_id.as_deref().is_none_or(str::is_empty) {
+        return Err("Select an external provider profile".to_string().into());
+    }
+    engine::start(a, id, p.prompt, p.engine, p.model, p.provider_id).await?;
     Ok(Json(json!({"ok":true})))
 }
 async fn control(a: App, id: String, message: Value) -> Result<Json<Value>> {
@@ -414,6 +459,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         token: Arc::new(token.clone()),
         bridge_path,
         settings,
+        providers: providers::Providers::load(data.clone())?,
     };
     let port = std::env::var("AGENT_DESK_PORT")
         .unwrap_or_else(|_| "4317".into())
@@ -463,6 +509,7 @@ mod tests {
             token: Arc::new("secret".into()),
             bridge_path: PathBuf::new(),
             settings: settings::Settings::load(std::env::temp_dir()).unwrap(),
+            providers: providers::Providers::load(std::env::temp_dir()).unwrap(),
         };
         let router = router(app, PathBuf::from("ui/dist"));
         let response = router

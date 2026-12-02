@@ -71,10 +71,26 @@ pub async fn start(
     prompt: String,
     engine: String,
     model: Option<String>,
+    provider_id: Option<String>,
 ) -> Result<(), String> {
-    if !["demo", "claude", "cli", "agy"].contains(&engine.as_str()) {
+    if !["demo", "claude", "cli", "agy", "codex", "provider"].contains(&engine.as_str()) {
         return Err("Unknown engine".into());
     }
+    let provider_id = if engine == "provider" {
+        Some(provider_id.ok_or("Select a custom provider")?)
+    } else {
+        None
+    };
+    let provider = if let Some(provider_id) = provider_id.clone() {
+        let providers = app.providers.clone();
+        Some(
+            tokio::task::spawn_blocking(move || providers.resolve(&provider_id))
+                .await
+                .map_err(|_| "Could not resolve provider credentials")??,
+        )
+    } else {
+        None
+    };
     let (project, path, mut resume, _) = app.store.context(id.clone()).await?;
     let mut runs = app.runs.lock().await;
     if runs.values().any(|r| r.project_id == project) {
@@ -95,18 +111,26 @@ pub async fn start(
     if engine == "agy" {
         crate::agy::available()?;
     }
+    if engine == "codex" || engine == "provider" {
+        crate::codex::available()?;
+    }
     let sid = id.clone();
-    let mode: Option<String> = app
+    let (mode, saved_provider): (Option<String>, Option<String>) = app
         .store
         .run(move |c| {
-            c.query_row("SELECT engine_mode FROM sessions WHERE id=?1", [sid], |r| {
-                r.get(0)
-            })
+            c.query_row(
+                "SELECT engine_mode,provider_id FROM sessions WHERE id=?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .map_err(err)
         })
         .await?;
     // Legacy engine ids came from the SDK bridge, never the installed CLI.
     resume = resume_for_mode(resume, mode.as_deref(), &engine);
+    if engine == "provider" && saved_provider != provider_id {
+        resume = None;
+    }
     let sid = id.clone();
     let mode = engine.clone();
     let saved_resume = resume.clone();
@@ -114,8 +138,8 @@ pub async fn start(
     app.store
         .run(move |c| {
             c.execute(
-                "UPDATE sessions SET engine_mode=?2,engine_session_id=?3,model=?4 WHERE id=?1",
-                rusqlite::params![sid, mode, saved_resume, saved_model],
+                "UPDATE sessions SET engine_mode=?2,engine_session_id=?3,model=?4,provider_id=?5 WHERE id=?1",
+                rusqlite::params![sid, mode, saved_resume, saved_model, provider_id],
             )
             .map_err(err)?;
             Ok(())
@@ -143,6 +167,16 @@ pub async fn start(
             crate::cli::run(&app, &id, &path, &prompt, resume, model, receiver).await
         } else if engine == "agy" {
             crate::agy::run(&app, &id, &path, &prompt, resume, model, receiver).await
+        } else if engine == "codex" || engine == "provider" {
+            crate::codex::run(
+                &app,
+                &id,
+                &path,
+                &prompt,
+                (resume, model, provider),
+                receiver,
+            )
+            .await
         } else {
             bridge(&app, &id, &path, &prompt, resume, model, receiver).await
         };

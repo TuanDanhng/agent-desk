@@ -21,6 +21,7 @@ jobs:
       - run: python3 -I tests/smoke.py
       - run: python3 -I tests/local_cli.py
       - run: python3 -I tests/antigravity.py
+      - run: python3 -I tests/codex.py
   javascript:
     runs-on: ubuntu-latest
     steps:
