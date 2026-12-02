@@ -4,7 +4,7 @@
 
 A local-first workspace for coding-agent tasks, conversations, approvals, and Git review.
 
-**Version 0.3.0 · early alpha.** Use your locally installed Claude Code CLI or Antigravity `agy` through its official ACP interface; the API / SDK engine remains optional. Ubuntu 24.04 amd64 packages bundle the desktop, backend, frontend, and optional SDK runtime, but not a host CLI installation or login. Release assets are published only after package checks; see release notes for the exact verification scope. CLI and SDK lifecycle tests run offline; real-user authentication and paid model execution are not end-to-end verified.
+**Version 0.4.0 · early alpha.** Use your locally installed Claude Code CLI, Codex CLI, or Antigravity `agy` through its official ACP interface; custom endpoint/key/model profiles use Codex's OpenAI Responses-compatible provider interface. The Claude API / SDK engine remains optional. Ubuntu 24.04 amd64 packages bundle the desktop, backend, frontend, and optional SDK runtime, but not a host CLI installation or login. Release assets are published only after package checks; see release notes for the exact verification scope. CLI and SDK lifecycle tests run offline; real-user authentication and paid model execution are not end-to-end verified.
 
 ![Agent Desk workspace in deterministic demo mode](docs/workspace.png)
 
@@ -59,7 +59,15 @@ The demo makes no network model calls, runs no inspection commands, and modifies
 
 ## Engines and models
 
-Each engine has its own model selector. Claude engines accept CLI/SDK aliases and custom model IDs; listed aliases do not guarantee your account has access. Antigravity model IDs come from the installed `agy models` command and are account-dependent. A blank/default choice leaves model selection to the engine. Availability checks and model discovery are not proof that a paid request will succeed.
+Each engine has its own model selector. Claude engines accept CLI/SDK aliases and custom model IDs; listed aliases do not guarantee your account has access. Antigravity model IDs come from the installed `agy models` command and are account-dependent. Codex and custom providers offer Default/custom IDs only; a profile's optional model is the default unless the run overrides it. A blank/default choice otherwise leaves model selection to the engine. Availability checks and model discovery are not proof that a paid request will succeed.
+
+### Local Codex and custom providers
+
+Install the official Codex CLI and sign in through its own CLI outside Agent Desk, then select **Local Codex CLI**. Agent Desk launches the installed executable with its normal local authentication; it does not extract OAuth tokens or promise subscription entitlement. Set `AGENT_DESK_CODEX_BIN` to an absolute executable path if automatic discovery cannot find it.
+
+For an external or local endpoint, save a provider profile in Settings with its name, base URL, API key, and optional default model, then explicitly select that profile for a run. **This requires the installed Codex CLI and an OpenAI Responses-compatible endpoint**; generic Chat Completions and the Anthropic Messages protocol are not supported by this adapter. Remote endpoints require HTTPS; HTTP is allowed only on loopback. Profile metadata is stored in `providers.json`, while each key is stored separately in Secret Service by profile ID. Saving or selecting a profile makes no automatic provider test request. Explicit runs send prompts and relevant project/tool context to the selected destination; review the displayed endpoint first.
+
+Codex runs use `workspace-write` sandboxing and `approval_policy="never"`: tools needing approval are denied, not auto-approved. There are no Codex GUI approval cards yet. Codex and provider model selectors offer **Default** or an exact custom model ID, not an invented catalog; a provider's default model applies unless the run overrides it. See [provider setup and boundaries](docs/providers.md).
 
 ### Local Antigravity CLI (ACP)
 
@@ -118,6 +126,7 @@ Svelte / TypeScript UI
         │ authenticated loopback HTTP
 Rust / Tokio / Axum ─── SQLite
         ├── Installed Claude CLI ─── normal CLI config/auth + local tools
+        ├── Installed Codex CLI ─── own CLI auth or explicit Responses provider profile
         ├── Installed Antigravity CLI ─── official ACP + inherited CLI auth
         └── Optional Agent SDK bridge ─── local tools + provider API
 ```
@@ -138,6 +147,7 @@ Local database data includes prompts, tool requests, and outputs in plaintext. U
 | `AGENT_DESK_BRIDGE` | Source checkout's `bridge/src/index.mjs` | SDK bridge entry point |
 | `AGENT_DESK_NODE` | `node` | Packaged bridge runtime executable |
 | `AGENT_DESK_CLAUDE_BIN` | `~/.local/bin/claude`, then `PATH` | Absolute installed CLI executable override |
+| `AGENT_DESK_CODEX_BIN` | `~/.local/bin/codex`, then `PATH` | Absolute installed Codex CLI executable override |
 | `AGENT_DESK_AGY_BIN` | `~/.local/bin/agy`, then `PATH` | Absolute installed Antigravity `agy` executable override |
 | `AGENT_DESK_BIND` | `127.0.0.1` | Explicit `0.0.0.0` is reserved for container networking |
 | `AGENT_DESK_CREDENTIAL_STORE` | `keyring` | Docker sets `environment` to disable persistent credential writes |
