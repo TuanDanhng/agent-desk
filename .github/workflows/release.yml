@@ -46,7 +46,7 @@ jobs:
             python3 -I desktop/verify-package.py dist/agent-desk_*_amd64.deb --secret-service
           '
           # A real WebKit window, with no terminal credentials, keyring or Node on PATH.
-          xvfb-run -a python3 -I desktop/smoke-installed.py
+          dbus-run-session -- xvfb-run -a python3 -I desktop/smoke-installed.py
           sudo apt-get remove -y agent-desk
           test ! -e /usr/bin/agent-desk
       - uses: actions/upload-artifact@v4

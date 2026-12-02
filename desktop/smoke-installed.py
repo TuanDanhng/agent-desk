@@ -15,10 +15,11 @@ with tempfile.TemporaryDirectory(prefix="agent-desk-desktop-") as temp:
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("AGENT_DESK_")
            and key not in {"ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_FILE"}}
-    # Prove a missing session keyring does not stop the no-key desktop opening.
-    # This process must never access the host/runner's login keyring.
+    # A legitimate isolated session bus is needed by WebKit. Environment mode
+    # with no credentials proves the no-key desktop works without a keyring.
+    # Real Secret Service storage is tested separately by verify-package.py.
     env.update(AGENT_DESK_DATA=temp, AGENT_DESK_PORT=str(port), PATH="/usr/bin:/bin",
-               DBUS_SESSION_BUS_ADDRESS="unix:path=" + temp + "/no-session-bus",
+               AGENT_DESK_CREDENTIAL_STORE="environment",
                HOME=temp, XDG_DATA_HOME=temp + "/data",
                XDG_CONFIG_HOME=temp + "/config", XDG_RUNTIME_DIR=temp + "/runtime")
     Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
