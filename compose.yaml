@@ -1,0 +1,25 @@
+services:
+  agent-desk:
+    build: .
+    image: agent-desk:local
+    init: true
+    ports:
+      - "127.0.0.1:4317:4317"
+    environment:
+      # Pass through only when exported on the host; never bake credentials in.
+      - ANTHROPIC_API_KEY
+    volumes:
+      - agent-desk-data:/data
+      - type: bind
+        source: ./projects
+        target: /projects
+        bind:
+          create_host_path: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+
+volumes:
+  agent-desk-data:

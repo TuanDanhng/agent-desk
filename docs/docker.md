@@ -1,0 +1,89 @@
+# Docker browser distribution
+
+Ubuntu is the primary Docker host. Install Docker Engine and the Docker Compose plugin using the [official Ubuntu instructions](https://docs.docker.com/engine/install/ubuntu/), and make sure `docker info` and `docker compose version` work. Docker access itself grants powerful host privileges; use an account you trust.
+
+You do **not** need Rust, Node.js, or npm on the host. The multi-stage Dockerfile builds the UI and a Rust release binary, installs the bridge's locked production dependencies (including the official SDK's platform-specific CLI), and packages Node.js 22 in the runtime image. Internet access is needed for the initial build. Linux amd64 and arm64 are the intended image architectures; each must be built/tested on its target architecture.
+
+## Load a prebuilt image
+
+For a release that provides `agent-desk_0.1.0_linux_amd64.docker.tar.gz`, download that archive and its accompanying SHA-256 checksum file from the release. This archive is for Linux amd64; do not assume it supports arm64. Verify the checksum, then load the image:
+
+```bash
+sha256sum --check agent-desk_0.1.0_linux_amd64.docker.tar.gz.sha256
+gzip -dc agent-desk_0.1.0_linux_amd64.docker.tar.gz | docker load
+mkdir -p projects
+docker run -d --name agent-desk --init \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  --stop-timeout 15 \
+  -p 127.0.0.1:4317:4317 \
+  --mount type=volume,source=agent-desk-data,target=/data \
+  --mount type=bind,source="$(pwd)/projects",target=/projects \
+  agent-desk:0.1.0
+docker logs agent-desk
+```
+
+Open the complete token URL printed in the logs, then use application settings to configure a key when you want the live engine. No source checkout or build tools are needed for this path. For an environment-based key, export it first and add `--env ANTHROPIC_API_KEY` to `docker run`; never put its value into an image or command example. Container recreation is needed to import changed host environment values. Use `docker stop agent-desk` to stop; `docker start agent-desk` restarts it with the same mounts and original environment. To change the image or environment, stop and remove that container and run it again with the same named volume and project bind. Removing a container does not delete this named volume. Stop the prebuilt container before starting Compose on the same port. Compose uses a separately prefixed volume by default; switching launch methods does not automatically migrate data.
+
+## Build from source with Compose
+
+Run these commands from the repository root:
+
+```bash
+mkdir -p projects
+# Put or clone a trusted repository into projects/my-project.
+docker compose up --build -d
+docker compose logs agent-desk
+```
+
+Open the complete `AGENT_DESK_URL=http://127.0.0.1:4317/#token=...` line printed by the server. The fragment is the per-launch access token; keep both the URL and container logs private. A restart generates a new token, so reopen the newly printed URL. Do not open `0.0.0.0` in the browser.
+
+In the app, add `/projects/my-project`, not the host's absolute path. Create a task, keep **Demo · no AI** selected, send a message, and allow or deny the simulated request. Demo mode does not require credentials or make model calls.
+
+Compose binds the published port to **host loopback only** (`127.0.0.1:4317:4317`). The server explicitly binds `0.0.0.0` **inside the container** so Docker port forwarding can reach it, but advertises the loopback browser URL. Do not change the published address to `0.0.0.0`, use host networking, or expose this alpha as a remote/multi-user service.
+
+## Enable the Claude engine
+
+Open application settings and enter your API key in the password field. Saving updates engine availability immediately; no restart is required. The saved key takes precedence over `ANTHROPIC_API_KEY` and is stored as **plaintext**, not encrypted, in `/data/app/api-key` with mode `0600` inside the protected application data directory. Protect the persistent volume and its backups. Clear the saved key to fall back to the environment value.
+
+Alternatively, export `ANTHROPIC_API_KEY` in the host shell using your normal secret-management workflow, then recreate the service:
+
+```bash
+# ANTHROPIC_API_KEY must already be exported; do not put its value in this file.
+: "${ANTHROPIC_API_KEY:?Export ANTHROPIC_API_KEY first}"
+docker compose up -d --force-recreate
+docker compose logs agent-desk
+```
+
+Select **Claude** in the composer. Provider usage is billed to your API account. This Docker workflow passes credentials at runtime, never as build arguments or image layers. Do not commit a key or include it in bug reports. Anyone able to inspect Docker containers can inspect their environment; this is not a Docker-secrets integration. Subscription login reuse is not supported.
+
+For environment-based configuration, after setting, changing, or unsetting the key, use `docker compose up -d --force-recreate`; `docker compose restart` alone does **not** import a changed host environment. Reopen the new token URL. To return to demo-only mode, `unset ANTHROPIC_API_KEY`, clear any key previously saved through application settings, and recreate the service. Application-saved settings live in the persistent data volume; environment changes do not delete them.
+
+## Workspace and persistence
+
+- `./projects` is a read/write bind mount at `/projects`. Create it before starting; Compose deliberately refuses to silently create a root-owned directory. Only mount projects you trust and are willing to let an agent modify. Back up important work and inspect Git diffs.
+- The process runs as the image's nonroot `node` user, UID/GID **1000:1000**. On Ubuntu, the mounted repositories must be readable and writable by that identity. Check `id` and `ls -ld projects projects/my-project` if writes fail. If ownership differs, prepare a dedicated copy with appropriate ownership/permissions; do not solve this with privileged mode or a root service. Git also rejects repositories owned by another UID. The image does not globally disable Git's ownership checks.
+- The named `agent-desk-data` volume is mounted at `/data`. `/data/app` stores SQLite state and `/data/home` is the persistent home for SDK session history and user configuration. This keeps both app and SDK resume data across container recreation. Compose prefixes the actual volume name with its project name.
+- `docker compose down` preserves the named volume and the host project files. **`docker compose down -v` deletes app state and SDK history**, but not the bind-mounted projects. Back up the volume with the service stopped for a consistent SQLite copy; protect backups because prompts, tool output, and session history are plaintext.
+
+Tools run **inside the container**, in the selected `/projects/...` workspace. Host paths outside the mounts are not available. The image includes Git, a shell, Node.js 22/npm, and the SDK CLI, but not Rust, Python, Docker, or every project-specific toolchain. Build a derivative image if your repository needs more tools. Container-local dependencies and writes outside `/data` and `/projects` disappear on recreation.
+
+This is not an arbitrary host-command runner. The distribution does not mount the Docker socket, host home, SSH credentials, or host root, and uses neither privileged mode nor host networking. Tools can still alter the mounted workspaces, read container-accessible files and environment (including the API key), and make outbound network requests. UI approvals and the SDK permission callback are not a complete OS sandbox or an every-tool confirmation gate. Use trusted projects and keep the default mount boundary.
+
+## Operations and troubleshooting
+
+```bash
+docker compose ps
+docker compose logs --tail=100 agent-desk
+docker compose stop
+docker compose up -d
+# Rebuild after updating application sources:
+docker compose up --build -d
+```
+
+Compose's init process reaps orphaned children; shutdown sends SIGINT to let the backend interrupt active runs, with a 15-second grace period. Interrupted work is not automatically replayed. Check unexpected tool descendants and the project diff before retrying.
+
+The installed resource paths are explicit: `AGENT_DESK_UI=/opt/agent-desk/ui`, `AGENT_DESK_BRIDGE=/opt/agent-desk/bridge/src/index.mjs`, `AGENT_DESK_DATA=/data/app`, and `HOME=/data/home`. The Dockerfile opts into `AGENT_DESK_BIND=0.0.0.0` and fixes `AGENT_DESK_PORT=4317`; ordinary non-container launches remain loopback-only by default. If you change an internal port, update both the published port and the URL you open.
+
+The SDK installs an architecture-specific optional executable. Do not replace the bridge installation with `npm ci --omit=optional` or copy host `node_modules` into the image. The build checks that the target CLI is present and executable; lifecycle scripts remain enabled. No separate global CLI installation is required.
+
+Docker packaging does not establish authenticated live-engine correctness. Offline checks and demo smoke tests do not verify paid inference, real permission callbacks, or persisted live-session resume; those require a separately authorized API integration run. The Tauri desktop shell is not included.
