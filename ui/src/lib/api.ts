@@ -1,4 +1,4 @@
-import type { State, Health, Settings, Event, Review, Project, Task, Session } from './types';
+import type { State, Health, CliStatus, Engine, Settings, Event, Review, Project, Task, Session } from './types';
 
 declare global { interface Window { __AGENT_DESK_API__?: string } }
 // Optional runtime override must be same-origin or loopback; never send the token elsewhere.
@@ -42,13 +42,14 @@ const sessionPath = (id: string) => '/sessions/' + encodeURIComponent(id);
 export const api = {
   state: () => request<State>('/state'),
   health: () => request<Health>('/health'),
+  cliStatus: () => request<CliStatus>('/cli/status'),
   settings: () => request<Settings>('/settings'),
   saveSettings: (api_key: string) => request<void>('/settings', 'PUT', { api_key }),
   migrateSettings: () => request<void>('/settings/migrate', 'POST', {}),
   project: (path: string) => request<Project>('/projects', 'POST', { path }),
   task: (project_id: string, title: string) => request<{ task: Task; session: Session }>('/tasks', 'POST', { project_id, title }),
   events: (id: string, after: number) => request<Event[]>(sessionPath(id) + '/events?after=' + after),
-  send: (id: string, prompt: string, engine: 'demo' | 'claude') => request(sessionPath(id) + '/send', 'POST', { prompt, engine }),
+  send: (id: string, prompt: string, engine: Engine) => request(sessionPath(id) + '/send', 'POST', { prompt, engine }),
   stop: (id: string) => request(sessionPath(id) + '/stop', 'POST'),
   approval: (id: string, request_id: string, allow: boolean) => request(sessionPath(id) + '/approval', 'POST', { request_id, allow }),
   draft: (id: string, draft: string) => request(sessionPath(id) + '/draft', 'PUT', { draft }),

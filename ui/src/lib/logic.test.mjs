@@ -3,7 +3,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { markdownBlocks, messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials } from './logic.mjs';
+import { markdownBlocks, messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup } from './logic.mjs';
+
+test('local CLI readiness is independent of optional API credentials', () => {
+  assert.equal(engineReady('cli', null, { engine_available: true }), false);
+  assert.equal(needsCliSetup(null), true);
+  for (const installed of [false, true]) {
+    for (const authenticated of [false, true, null]) {
+      const cli = { installed, authenticated, path: installed ? '/usr/bin/claude' : null, version: null, auth_error: null };
+      const ready = installed && authenticated !== false;
+      assert.equal(engineReady('cli', cli, { engine_available: false }), ready);
+      assert.equal(needsCliSetup(cli), !ready);
+      assert.equal(engineReady('claude', cli, { engine_available: false }), false);
+      assert.equal(engineReady('claude', cli, { engine_available: true }), true);
+      assert.equal(engineReady('demo', cli, null), true);
+    }
+  }
+});
 
 test('credential controls require an available desktop keyring; migration also requires a legacy file', () => {
   assert.equal(canManageCredentials(null), false);
@@ -32,6 +48,7 @@ test('settings API sends explicit migration only and never exposes credential er
     globalThis.sessionStorage = { getItem: () => null, setItem: () => assert.fail('must not store API keys') };
     globalThis.fetch = async (url, options) => {
       calls.push({ url, ...options });
+      if (url.endsWith('/cli/status')) return Response.json({ installed: true, path: '/usr/bin/claude', version: 'test-version', authenticated: null, auth_error: 'Status unsupported' });
       return new Response(fail ? 'secret-must-not-be-shown' : null, { status: fail ? 500 : 204 });
     };
     const { api } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
@@ -47,6 +64,16 @@ test('settings API sends explicit migration only and never exposes credential er
     assert.deepEqual(JSON.parse(calls[2].body), { api_key: 'test-key' });
     await api.saveSettings('');
     assert.deepEqual(JSON.parse(calls[3].body), { api_key: '' });
+    assert.deepEqual(await api.cliStatus(), { installed: true, path: '/usr/bin/claude', version: 'test-version', authenticated: null, auth_error: 'Status unsupported' });
+    assert.equal(calls[4].url, 'http://localhost/api/cli/status');
+    assert.equal(calls[4].method, 'GET');
+    for (const engine of ['cli', 'claude', 'demo']) {
+      await api.send('session/1', 'hello', engine);
+      const call = calls.at(-1);
+      assert.equal(call.url, 'http://localhost/api/sessions/session%2F1/send');
+      assert.equal(call.method, 'POST');
+      assert.deepEqual(JSON.parse(call.body), { prompt: 'hello', engine });
+    }
     fail = true;
     for (const operation of [() => api.settings(), () => api.saveSettings('test-key'), () => api.migrateSettings()]) {
       await assert.rejects(operation(), (error) => !error.message.includes('secret-must-not-be-shown'));

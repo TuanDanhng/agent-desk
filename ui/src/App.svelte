@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { api } from './lib/api';
-  import type { State, Event, Health, Settings, Review, Task } from './lib/types';
-  import { messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials } from './lib/logic.mjs';
+  import type { State, Event, Health, CliStatus, Engine, Settings, Review, Task } from './lib/types';
+  import { messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup } from './lib/logic.mjs';
   import Markdown from './Markdown.svelte';
 
   let state: State = { projects: [], tasks: [], sessions: [] };
@@ -12,7 +12,10 @@
   let error = '';
   let eventError = '';
   let busy = false;
-  let engine: 'demo' | 'claude' = 'claude';
+  let engine: Engine = 'cli';
+  let cli: CliStatus | null = null;
+  let cliLoading = false;
+  let cliError = '';
   let settingsDialog: HTMLDialogElement;
   let settings: Settings | null = null;
   let apiKey = '';
@@ -46,6 +49,7 @@
   let alive = true;
   let refreshing: Promise<void> | undefined;
 
+  $: ready = engineReady(engine, cli, health);
   $: session = state.sessions.find((s) => s.id === selected);
   $: task = state.tasks.find((t) => t.id === session?.task_id);
   $: project = state.projects.find((p) => p.id === task?.project_id);
@@ -85,20 +89,26 @@
   async function connect() {
     loading = true;
     try {
-      await Promise.all([refresh(), api.health().then((value) => { health = value; })]);
+      await Promise.all([refresh(), api.health().then((value) => { health = value; }), checkCli()]);
       error = '';
       if (firstConnection) {
         firstConnection = false;
-        if (!health?.engine_available) void openSettings();
+        if (needsCliSetup(cli)) void openSettings();
       }
     }
     catch (e) { error = message(e); }
     finally { loading = false; }
   }
+  async function checkCli() {
+    cliLoading = true; cliError = '';
+    try { cli = await api.cliStatus(); }
+    catch { cli = null; cliError = 'Could not detect the local CLI. Check the backend connection, then recheck.'; }
+    finally { cliLoading = false; }
+  }
   async function openSettings() {
     apiKey = ''; settingsError = ''; settingsNotice = ''; settings = null;
     settingsDialog.showModal();
-    await loadSettings();
+    await Promise.all([loadSettings(), checkCli()]);
   }
   async function loadSettings() {
     settingsLoading = true; settingsError = '';
@@ -203,7 +213,7 @@
   async function send() {
     const id = selected;
     const prompt = (drafts[id] ?? '').trim();
-    if (!id || !prompt || busy || active || composing || (engine === 'claude' && !health?.engine_available)) return;
+    if (!id || !prompt || busy || active || composing || !ready) return;
     busy = true;
     try {
       clearTimeout(draftTimer);
@@ -303,13 +313,13 @@
 
   <main>
     <header class="topbar"><div class="breadcrumbs">{project?.name ?? 'Your workspace'}<span>/</span><strong>{task?.title ?? 'Overview'}</strong></div><div class="topbar-actions"><span class="local-label">LOCAL ONLY</span><button onclick={() => { void openSettings(); }}>Settings</button></div></header>
-    {#if health && !health.engine_available}<div class="setup-banner"><span>Connect Claude to start real work. Demo is an optional simulation.</span><button onclick={() => { void openSettings(); }}>Configure Claude</button></div>{/if}
+    {#if health && engine === 'cli' && needsCliSetup(cli)}<div class="setup-banner"><span>Set up the local Claude Code CLI. No API key is required for local CLI mode.</span><button onclick={() => { void openSettings(); }}>Set up local CLI</button></div>{/if}
     {#if error}<div class="error-banner" role="alert"><span>{error}</span><button onclick={() => { void connect(); }}>Reconnect</button><button class="quiet" aria-label="Dismiss error" onclick={() => error = ''}>×</button></div>{/if}
     {#if session && task}
       <div class="session-header"><div><div class="eyebrow">WORK SESSION</div><h1>{task.title}</h1><div class="session-meta"><span class="status-dot {session.status}"></span>{session.status.replace('_', ' ')}<span>·</span><span>{new Date(session.created_at).toLocaleString()}</span></div></div><div class="header-actions"><label class="sr-only" for="task-status">Task status</label><select id="task-status" value={task.status} disabled={busy} onchange={(e) => changeStatus(e.currentTarget.value as Task['status'])}><option value="todo">To do</option><option value="in_progress">In progress</option><option value="review">Review</option><option value="done">Done</option></select><button class:chosen={reviewOpen} onclick={() => { reviewOpen = !reviewOpen; if (reviewOpen) void loadReview(); }}>Review changes</button></div></div>
       <div class="session-body" class:with-review={reviewOpen}>
         <section class="conversation" aria-label="Session conversation">
-          <div class="mode-notice"><span class="mode-chip">{engine === 'demo' ? 'DEMO' : 'CLAUDE'}</span><span>{engine === 'demo' ? 'Simulation mode. No AI calls are made.' : 'Live engine. Prompts and approved tools run through the configured backend.'}</span></div>
+          <div class="mode-notice"><span class="mode-chip">{engine === 'demo' ? 'DEMO' : engine === 'cli' ? 'LOCAL CLI' : 'API / SDK'}</span><span>{engine === 'demo' ? 'Simulation mode. No AI calls are made.' : engine === 'cli' ? 'Creates or resumes CLI sessions managed by this app, not an arbitrary running terminal session. CLI prompts requiring approval are currently denied; app approval cards apply to API / SDK mode only.' : 'Optional API / SDK engine. Tool approval cards below apply to this mode.'}</span></div>
           {#if eventError}<div class="error-banner" role="alert">{eventError} Retrying…</div>{/if}
           <div class="timeline" bind:this={scroller} onscroll={() => { nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 100; if (nearBottom) newOutput = false; }}>
             {#if !timeline.length}<div class="conversation-empty"><div class="empty-symbol">↗</div><h2>A clear space to build.</h2><p>Describe the next step. Review tool requests<br />and changes before moving forward.</p></div>{/if}
@@ -331,8 +341,8 @@
           {#if newOutput}<button class="new-output" onclick={scrollBottom}>New output ↓</button>{/if}
           <form class="composer" onsubmit={(e) => { e.preventDefault(); void send(); }}>
             <label class="sr-only" for="prompt">Message for this session</label><textarea id="prompt" placeholder="Describe what you want to work on…" value={drafts[selected] ?? ''} oninput={(e) => editDraft(e.currentTarget.value)} oncompositionstart={() => composing = true} oncompositionend={() => composing = false} onkeydown={(e) => { if (isSendShortcut(e) && !composing) { e.preventDefault(); void send(); } }} rows="3"></textarea>
-            <div class="composer-toolbar"><div class="engine-select"><label for="engine">Engine</label><select id="engine" bind:value={engine} disabled={active || busy}><option value="claude">Claude{!health?.engine_available ? ' · setup required' : ''}</option><option value="demo">Demo · simulation, no AI</option></select></div><div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || (engine === 'claude' && !health?.engine_available)}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div></div>
-            {#if !health?.engine_available}<small class="engine-hint">Claude needs configuration. <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Configure Claude</button> Or select Demo for a simulation.</small>{/if}
+            <div class="composer-toolbar"><div class="engine-select"><label for="engine">Engine</label><select id="engine" bind:value={engine} disabled={active || busy}><option value="cli">Local Claude Code CLI{needsCliSetup(cli) ? ' · setup required' : ''}</option><option value="claude">API / SDK · optional{!health?.engine_available ? ' · setup required' : ''}</option><option value="demo">Demo · simulation, no AI</option></select></div><div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div></div>
+            {#if !ready}<small class="engine-hint">{engine === 'cli' ? 'Local CLI needs installation or terminal login.' : 'Optional API / SDK mode needs configuration.'} <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Open settings</button> Or select Demo for a simulation.</small>{:else if engine === 'cli' && cli?.authenticated === null}<small class="engine-hint">CLI authentication could not be verified. Sending is enabled; the CLI will decide whether login is required. Recheck in Settings.</small>{/if}
           </form>
         </section>
         {#if reviewOpen}<aside class="review-panel" aria-label="Git review"><div class="review-heading"><h2>Working tree</h2><button class="quiet" disabled={reviewLoading} onclick={loadReview}>Refresh</button><button class="quiet" aria-label="Close review" onclick={() => reviewOpen = false}>×</button></div><p class="review-warning">Raw repository diff. The baseline may include existing changes; this view does not attribute changes to this session.</p>{#if reviewLoading}<p class="muted">Reading git changes…</p>{:else if reviewError}<p class="event-error" role="alert">{reviewError}</p>{:else if review}<dl><dt>Baseline</dt><dd>{review.baseline}</dd><dt>Current</dt><dd>{review.current}</dd></dl><h3>Raw diff</h3><pre class="diff">{review.diff || 'No tracked changes reported.'}</pre><h3>Untracked files</h3>{#if review.untracked.length}<ul>{#each review.untracked as file}<li><code>{file}</code></li>{/each}</ul>{:else}<p class="muted">No untracked files reported.</p>{/if}{/if}</aside>{/if}
@@ -345,11 +355,30 @@
 
 <dialog class="settings-dialog" bind:this={settingsDialog} aria-labelledby="settings-title" aria-describedby="settings-description" oncancel={(e) => { if (settingsSaving) e.preventDefault(); }} onclose={() => { apiKey = ''; }}>
   <form onsubmit={(e) => { e.preventDefault(); void saveSettings(); }}>
-    <div class="dialog-heading"><h2 id="settings-title">Connect your workspace</h2><button type="button" class="quiet" disabled={settingsSaving} aria-label="Close settings" onclick={() => settingsDialog.close()}>×</button></div>
-    <p id="settings-description" class="muted">Use your Anthropic API key to run Claude. Desktop keys are saved by your system keyring using Secret Service. Docker credentials are configured on the backend, not in the browser.</p>
+    <div class="dialog-heading"><h2 id="settings-title">Workspace settings</h2><button type="button" class="quiet" disabled={settingsSaving} aria-label="Close settings" onclick={() => settingsDialog.close()}>×</button></div>
+    <p id="settings-description" class="muted">Start with your local Claude Code CLI. API / SDK mode is optional and configured separately below.</p>
+    <section class="cli-settings" aria-labelledby="cli-title">
+      <h3 id="cli-title">Local CLI · default</h3>
+      <p>No API key is required by Agent Desk for this mode. The CLI manages its own authentication; this page never reads CLI credentials.</p>
+      <div class="settings-status" role="status"><span class="status-dot" class:running={engineReady('cli', cli, health)}></span><strong>{cliLoading ? 'Checking local CLI…' : !cli ? 'CLI status unavailable' : !cli.installed ? 'Claude Code CLI not found' : cli.authenticated === true ? 'Local CLI ready' : cli.authenticated === false ? 'Terminal login required' : 'Installed · authentication unverified'}</strong></div>
+      {#if cli?.installed}<div class="settings-logs"><span>Executable</span><code>{cli.path ?? 'Path unavailable'}</code><span>Version</span><code>{cli.version ?? 'Unknown'}</code></div>{/if}
+      {#if cli?.auth_error}<p class="storage-warning">{cli.auth_error}</p>{/if}
+      {#if cli?.installed && cli.authenticated === null}<p class="storage-warning">Sending is allowed, but authentication could not be verified. The CLI decides whether it can run; log in from your terminal if needed.</p>{/if}
+      {#if cliError}<p class="event-error" role="alert">{cliError}</p>{/if}
+      <button type="button" disabled={cliLoading} onclick={() => { void checkCli(); }}>{cliLoading ? 'Detecting…' : 'Detect / recheck CLI'}</button>
+      <ol class="cli-instructions">
+        <li>Install Claude Code on the backend machine using the <a href="https://code.claude.com/docs/en/setup" target="_blank" rel="noreferrer">official installation instructions</a>.</li>
+        <li>Complete first login in your own terminal: <code>claude auth login</code>. Agent Desk does not provide in-app CLI authentication. Then recheck above.</li>
+        <li>If the backend cannot find it, set <code>AGENT_DESK_CLAUDE_BIN=/absolute/path/to/claude</code> in the backend environment and restart Agent Desk. This must point to the executable, not a credentials file.</li>
+      </ol>
+      <p class="storage-warning"><strong>CLI sessions and permissions</strong>This app creates CLI sessions and resumes only sessions it manages. It cannot attach to an arbitrary currently-running terminal session. Print mode uses <code>--permission-prompts none</code>: tool actions that require approval are currently denied, not bypassed. The app's permission cards apply only to API / SDK mode. For interactive approvals, use Claude Code directly in your terminal.</p>
+    </section>
+    <section class="api-settings" aria-labelledby="api-title">
+    <h3 id="api-title">API / SDK · optional</h3>
+    <p class="muted">Use an Anthropic API key only if you choose API / SDK mode. Desktop keys are saved by your system keyring using Secret Service. Docker credentials are configured on the backend, not in the browser.</p>
     {#if settingsLoading}<p class="muted" role="status">Loading engine settings…</p>{/if}
     {#if settings}
-      <div class="settings-status"><span class="status-dot" class:running={health?.engine_available}></span><strong>{health?.engine_available ? 'Claude is ready' : 'Claude needs setup'}</strong><span>{settings.api_key_configured ? 'API key configured' : 'No API key configured'}</span></div>
+      <div class="settings-status"><span class="status-dot" class:running={health?.engine_available}></span><strong>{health?.engine_available ? 'API / SDK is ready' : 'API / SDK needs setup'}</strong><span>{settings.api_key_configured ? 'API key configured' : 'No API key configured'}</span></div>
       {#if !settings.bridge_installed}<p class="event-error">The Claude engine bridge is missing from this installation. An API key alone will not enable Claude. Repair or reinstall Agent Desk.</p>{/if}
     {/if}
     {#if settings?.credential_store === 'environment'}
@@ -369,6 +398,7 @@
     {#if settings}<div class="settings-logs"><span>Diagnostic logs</span><code>{settings.log_directory}</code></div>{/if}
     {#if settingsError}<p class="event-error" role="alert">{settingsError}</p>{#if !settings}<button type="button" disabled={settingsLoading || settingsSaving} onclick={() => { void loadSettings(); }}>Retry connection</button>{/if}{/if}
     {#if settingsNotice}<p class="settings-success" role="status">{settingsNotice}</p>{/if}
+    </section>
     <div class="dialog-actions settings-actions">{#if settings?.credential_store !== 'environment'}<button type="button" disabled={settingsSaving || settingsLoading || !canManageCredentials(settings)} onclick={() => { void saveSettings(true); }}>Remove keyring key</button>{/if}<button type="button" disabled={settingsSaving} onclick={() => settingsDialog.close()}>Done</button>{#if settings?.credential_store !== 'environment'}<button class="primary" type="submit" disabled={settingsSaving || settingsLoading || !canManageCredentials(settings) || !apiKey.trim()}>{settingsSaving ? 'Updating…' : 'Save key'}</button>{/if}</div>
   </form>
 </dialog>

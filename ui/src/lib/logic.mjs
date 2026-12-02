@@ -57,6 +57,22 @@ export function canMigrateCredentials(settings) {
   return !!(canManageCredentials(settings) && settings?.legacy_key_file);
 }
 
+/** CLI auth can be unknown on older versions; let the installed CLI decide.
+ * @param {import('./types').Engine} engine
+ * @param {import('./types').CliStatus | null} cli
+ * @param {import('./types').Health | null} health
+ */
+export function engineReady(engine, cli, health) {
+  if (engine === 'demo') return true;
+  if (engine === 'claude') return health?.engine_available === true;
+  return cli?.installed === true && cli.authenticated !== false;
+}
+
+/** @param {import('./types').CliStatus | null} cli */
+export function needsCliSetup(cli) {
+  return !cli?.installed || cli.authenticated === false;
+}
+
 /** @param {KeyboardEvent} event */
 export function isSendShortcut(event) {
   return event.key === 'Enter' && event.ctrlKey && !event.isComposing && event.keyCode !== 229;
