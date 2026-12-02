@@ -17,6 +17,22 @@ const ENVIRONMENT_ERROR: &str = "Provider persistence is disabled in environment
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_METADATA: u64 = 1024 * 1024;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Runtime {
+    #[default]
+    Codex,
+    ClaudeCli,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct RuntimeOptions {
+    #[serde(default)]
+    pub runtime: Runtime,
+    pub subagent_model: Option<String>,
+    pub context_tokens: Option<u32>,
+}
+
 #[derive(Clone, Serialize)]
 pub struct Provider {
     pub id: String,
@@ -24,26 +40,30 @@ pub struct Provider {
     pub endpoint: String,
     pub model: String,
     pub key_configured: bool,
+    #[serde(flatten)]
+    pub options: RuntimeOptions,
 }
 
 // Deliberately separate from the public response: no credential or cached status on disk.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Profile {
     id: String,
     name: String,
     endpoint: String,
     model: String,
+    #[serde(flatten)]
+    options: RuntimeOptions,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderInput {
     pub id: Option<String>,
     pub name: String,
     pub endpoint: String,
     pub model: String,
     pub api_key: Option<String>,
+    #[serde(flatten)]
+    pub options: RuntimeOptions,
 }
 
 #[derive(Clone)]
@@ -109,12 +129,14 @@ impl Providers {
             }
             validate_fields(&profile.name, &profile.endpoint, &profile.model)
                 .map_err(|_| FILE_ERROR)?;
+            validate_options(&profile.options).map_err(|_| FILE_ERROR)?;
             providers.push(Provider {
                 id: profile.id,
                 name: profile.name,
                 endpoint: profile.endpoint,
                 model: profile.model,
                 key_configured: false,
+                options: profile.options,
             });
         }
         let store = Self {
@@ -150,6 +172,7 @@ impl Providers {
     pub fn save(&self, input: ProviderInput) -> Result<Provider, String> {
         self.writable()?;
         validate_fields(&input.name, &input.endpoint, &input.model)?;
+        validate_options(&input.options)?;
         if input
             .api_key
             .as_deref()
@@ -180,12 +203,19 @@ impl Providers {
         if index.is_none() && key.is_none() {
             return Err("A new provider requires an API key".into());
         }
+        if let Some(i) = index
+            && (state[i].endpoint != input.endpoint.trim()
+                || state[i].options.runtime != input.options.runtime)
+        {
+            return Err("Create a new profile to change the endpoint or runtime".into());
+        }
         let mut provider = Provider {
             id: input.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             name: input.name.trim().to_string(),
             endpoint: input.endpoint.trim().to_string(),
             model: input.model.trim().to_string(),
             key_configured: index.is_some_and(|i| state[i].key_configured) || key.is_some(),
+            options: input.options,
         };
         let mut next = state.clone();
         if let Some(i) = index {
@@ -298,6 +328,7 @@ impl Providers {
                 name: p.name.clone(),
                 endpoint: p.endpoint.clone(),
                 model: p.model.clone(),
+                options: p.options.clone(),
             })
             .collect();
         let bytes = serde_json::to_vec(&profiles).map_err(|_| FILE_ERROR)?;
@@ -487,6 +518,30 @@ fn validate_key(value: &str) -> Result<String, String> {
     }
 }
 
+fn validate_options(options: &RuntimeOptions) -> Result<(), String> {
+    if options.runtime == Runtime::Codex
+        && (options.subagent_model.is_some() || options.context_tokens.is_some())
+    {
+        return Err(
+            "Subagent model and context overrides are only supported by Claude CLI profiles".into(),
+        );
+    }
+    if options.subagent_model.as_ref().is_some_and(|model| {
+        model.is_empty()
+            || model.len() > 128
+            || model.chars().any(|c| c.is_control() || c.is_whitespace())
+    }) {
+        return Err("Invalid subagent model ID".into());
+    }
+    if options
+        .context_tokens
+        .is_some_and(|n| n == 0 || n > 2_000_000)
+    {
+        return Err("Agent Desk accepts context overrides from 1 to 2000000 tokens".into());
+    }
+    Ok(())
+}
+
 fn validate_fields(name: &str, endpoint: &str, model: &str) -> Result<(), String> {
     for (value, limit, label) in [(name, 100, "name"), (model, 128, "model")] {
         if value.trim().is_empty()
@@ -561,6 +616,7 @@ esac
                 endpoint: "https://example.com/v1".into(),
                 model: "model".into(),
                 api_key: Some("test-secret".into()),
+                options: RuntimeOptions::default(),
             }
         }
     }

@@ -16,7 +16,12 @@ use tokio::{
 };
 
 const LIMIT: u64 = 2_000_000;
-pub type Selection = (Option<String>, Option<String>, Option<(Provider, String)>);
+pub type Selection = (
+    Option<String>,
+    Option<String>,
+    Option<(Provider, String)>,
+    Option<String>,
+);
 
 fn executable(path: &Path) -> bool {
     if !path.is_absolute() || !path.is_file() {
@@ -133,7 +138,7 @@ pub async fn status() -> Value {
 }
 
 fn command(binary: &Path, path: &str, selection: &Selection) -> Command {
-    let (resume, model, provider) = selection;
+    let (resume, model, provider, effort) = selection;
     let mut cmd = Command::new(binary);
     cmd.arg("exec");
     if resume.is_some() {
@@ -165,6 +170,10 @@ fn command(binary: &Path, path: &str, selection: &Selection) -> Command {
         .or_else(|| provider.as_ref().map(|(p, _)| p.model.as_str()))
     {
         cmd.arg("--model").arg(model);
+    }
+    if let Some(effort) = effort {
+        cmd.arg("-c")
+            .arg(format!("model_reasoning_effort={}", json!(effort)));
     }
     // `--` keeps even an untrusted stored thread name from becoming a flag.
     cmd.arg("--");
@@ -216,7 +225,7 @@ impl Stream {
     }
 }
 
-fn redact(value: &mut Value, secret: Option<&str>) {
+pub(crate) fn redact(value: &mut Value, secret: Option<&str>) {
     let Some(secret) = secret.filter(|s| !s.is_empty()) else {
         return;
     };
@@ -364,11 +373,13 @@ mod tests {
             endpoint: "https://example.invalid/v1".into(),
             model: "chosen".into(),
             key_configured: true,
+            options: Default::default(),
         };
         let selection = (
             Some("thread".into()),
             None,
             Some((provider, "private-key".into())),
+            None,
         );
         let cmd = command(Path::new("/usr/bin/codex"), "/tmp", &selection);
         let args: Vec<_> = cmd
@@ -393,7 +404,11 @@ mod tests {
             std::ffi::OsStr::new("AGENT_DESK_PROVIDER_KEY"),
             Some(std::ffi::OsStr::new("private-key"))
         )));
-        let local = command(Path::new("/usr/bin/codex"), "/tmp", &(None, None, None));
+        let local = command(
+            Path::new("/usr/bin/codex"),
+            "/tmp",
+            &(None, None, None, None),
+        );
         assert_eq!(local.as_std().get_envs().count(), 0);
     }
 
@@ -408,7 +423,7 @@ mod tests {
         std::fs::write(&binary, "#!/bin/sh\n[ \"$(cat)\" = 'private 世界' ] || exit 4\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"hello 世界\"}}' '{\"type\":\"turn.completed\"}'\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         for resume in [None, Some("thread-id".into())] {
-            let selection = (resume, Some("custom;not shell".into()), None);
+            let selection = (resume, Some("custom;not shell".into()), None, None);
             let cmd = command(&binary, "/tmp", &selection);
             let args: Vec<_> = cmd
                 .as_std()
@@ -454,7 +469,7 @@ mod tests {
                 id,
                 "/tmp",
                 "private 世界",
-                (None, None, None),
+                (None, None, None, None),
                 rx,
                 &binary
             )
@@ -480,9 +495,17 @@ mod tests {
             )
             .unwrap();
             let (_tx, rx) = mpsc::channel(2);
-            let error = run_binary(&app, id, "/tmp", "test", (None, None, None), rx, &binary)
-                .await
-                .unwrap_err();
+            let error = run_binary(
+                &app,
+                id,
+                "/tmp",
+                "test",
+                (None, None, None, None),
+                rx,
+                &binary,
+            )
+            .await
+            .unwrap_err();
             assert!(!error.contains("private-key"));
         }
         std::fs::write(&binary, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
@@ -491,7 +514,15 @@ mod tests {
         assert_eq!(
             timeout(
                 Duration::from_secs(4),
-                run_binary(&app, id, "/tmp", "test", (None, None, None), rx, &binary)
+                run_binary(
+                    &app,
+                    id,
+                    "/tmp",
+                    "test",
+                    (None, None, None, None),
+                    rx,
+                    &binary
+                )
             )
             .await
             .unwrap(),

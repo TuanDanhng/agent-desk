@@ -158,7 +158,7 @@ def main():
         ]:
             assert (lib / resource).is_file(), f"Missing package resource: {resource}"
         for resource in [
-            "usr/bin/agent-desk", "usr/share/applications/agent-desk.desktop",
+            "usr/bin/agent-desk", "usr/share/applications/dev.agentdesk.desktop",
             "usr/share/icons/hicolor/scalable/apps/agent-desk.svg",
         ]:
             assert (root / resource).is_file(), f"Missing integration: {resource}"

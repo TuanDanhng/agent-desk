@@ -96,6 +96,7 @@ export function runBridge({ query, input, output, diagnostics, env = process.env
           cwd: command.cwd,
           ...(command.resume === undefined ? {} : { resume: command.resume }),
           ...(command.model === undefined ? {} : { model: command.model }),
+          ...(command.effort === undefined ? {} : { effort: command.effort }),
           abortController: controller,
           permissionMode: 'default',
           settingSources: [],
@@ -130,6 +131,9 @@ export function runBridge({ query, input, output, diagnostics, env = process.env
         || typeof command.cwd !== 'string' || !isAbsolute(command.cwd)
         || (command.resume !== undefined && (typeof command.resume !== 'string' || !command.resume.trim()))) {
         return fail('start requires a nonempty prompt, absolute cwd, and optional nonempty resume');
+      }
+      if (command.effort !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(command.effort)) {
+        return fail('Unsupported effort');
       }
       if (command.model !== undefined && (typeof command.model !== 'string'
         || !command.model.trim() || Buffer.byteLength(command.model, 'utf8') > 128

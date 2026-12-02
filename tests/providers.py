@@ -34,7 +34,8 @@ def main():
             metadata = root / "private-data/providers.json"
             saved = json.loads(metadata.read_text())
             assert saved == [{"id": ident, "name": "Package test",
-                              "endpoint": "https://provider.example/v1", "model": "test-model"}]
+                              "endpoint": "https://provider.example/v1", "model": "test-model", "runtime": "codex",
+                              "subagent_model": None, "context_tokens": None}]
             update = {"id": ident, "name": "Renamed", "endpoint": profile["endpoint"],
                       "model": "other-test-model", "api_key": ""}
             assert api("providers", "POST", update)["key_configured"]

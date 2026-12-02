@@ -57,10 +57,10 @@ cargo build --locked --release --manifest-path "$ROOT/desktop/Cargo.toml"
 install -m755 "$CARGO_TARGET_DIR/release/agent-desk" "$LIB/agent-desk"
 install -m755 "$CARGO_TARGET_DIR/release/agent-desk-desktop" "$LIB/agent-desk-desktop"
 install -m755 "$ROOT/desktop/agent-desk" "$STAGE/usr/bin/agent-desk"
-install -m644 "$ROOT/desktop/agent-desk.desktop" "$STAGE/usr/share/applications/agent-desk.desktop"
+install -m644 "$ROOT/desktop/agent-desk.desktop" "$STAGE/usr/share/applications/dev.agentdesk.desktop"
 install -m644 "$ROOT/assets/logo.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/agent-desk.svg"
 install -m644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/agent-desk/copyright"
-desktop-file-validate "$STAGE/usr/share/applications/agent-desk.desktop"
+desktop-file-validate "$STAGE/usr/share/applications/dev.agentdesk.desktop"
 
 # Derive distro library dependencies for ALL ELF payloads, including Node and SDK.
 # Bundling glibc/GTK is unsafe; apt installs the matching Ubuntu libraries instead.

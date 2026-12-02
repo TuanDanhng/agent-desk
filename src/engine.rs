@@ -72,6 +72,7 @@ pub async fn start(
     engine: String,
     model: Option<String>,
     provider_id: Option<String>,
+    effort: Option<String>,
 ) -> Result<(), String> {
     if !["demo", "claude", "cli", "agy", "codex", "provider"].contains(&engine.as_str()) {
         return Err("Unknown engine".into());
@@ -91,6 +92,9 @@ pub async fn start(
     } else {
         None
     };
+    let gateway = provider.as_ref().is_some_and(|(profile, _)| {
+        profile.options.runtime == crate::providers::Runtime::ClaudeCli
+    });
     let (project, path, mut resume, _) = app.store.context(id.clone()).await?;
     let mut runs = app.runs.lock().await;
     if runs.values().any(|r| r.project_id == project) {
@@ -111,7 +115,10 @@ pub async fn start(
     if engine == "agy" {
         crate::agy::available()?;
     }
-    if engine == "codex" || engine == "provider" {
+    if gateway {
+        crate::cli::discover()?;
+    }
+    if engine == "codex" || (engine == "provider" && !gateway) {
         crate::codex::available()?;
     }
     let sid = id.clone();
@@ -135,11 +142,12 @@ pub async fn start(
     let mode = engine.clone();
     let saved_resume = resume.clone();
     let saved_model = model.clone();
+    let saved_effort = effort.clone();
     app.store
         .run(move |c| {
             c.execute(
-                "UPDATE sessions SET engine_mode=?2,engine_session_id=?3,model=?4,provider_id=?5 WHERE id=?1",
-                rusqlite::params![sid, mode, saved_resume, saved_model, provider_id],
+                "UPDATE sessions SET engine_mode=?2,engine_session_id=?3,model=?4,provider_id=?5,effort=?6 WHERE id=?1",
+                rusqlite::params![sid, mode, saved_resume, saved_model, provider_id, saved_effort],
             )
             .map_err(err)?;
             Ok(())
@@ -163,22 +171,42 @@ pub async fn start(
     tokio::spawn(async move {
         let result = if engine == "demo" {
             demo(&app, &id, receiver).await
-        } else if engine == "cli" {
-            crate::cli::run(&app, &id, &path, &prompt, resume, model, receiver).await
+        } else if engine == "cli" || gateway {
+            crate::cli::run(
+                &app,
+                &id,
+                &path,
+                &prompt,
+                (resume, model, effort, provider),
+                receiver,
+            )
+            .await
         } else if engine == "agy" {
-            crate::agy::run(&app, &id, &path, &prompt, resume, model, receiver).await
+            crate::agy::run(
+                &app,
+                &id,
+                &path,
+                &prompt,
+                resume,
+                model.map(|id| match effort {
+                    Some(level) => format!("{id}-{level}"),
+                    None => id,
+                }),
+                receiver,
+            )
+            .await
         } else if engine == "codex" || engine == "provider" {
             crate::codex::run(
                 &app,
                 &id,
                 &path,
                 &prompt,
-                (resume, model, provider),
+                (resume, model, provider, effort),
                 receiver,
             )
             .await
         } else {
-            bridge(&app, &id, &path, &prompt, resume, model, receiver).await
+            bridge(&app, &id, &path, &prompt, (resume, model, effort), receiver).await
         };
         let sid = id.clone();
         let _=app.store.run(move|c| {
@@ -257,8 +285,7 @@ async fn bridge(
     id: &str,
     path: &str,
     prompt: &str,
-    resume: Option<String>,
-    model: Option<String>,
+    (resume, model, effort): (Option<String>, Option<String>, Option<String>),
     mut rx: mpsc::Receiver<Value>,
 ) -> Result<bool, String> {
     let key = app
@@ -285,6 +312,9 @@ async fn bridge(
     }
     if let Some(model) = model {
         start["model"] = json!(model);
+    }
+    if let Some(effort) = effort {
+        start["effort"] = json!(effort);
     }
     input
         .write_all(format!("{start}\n").as_bytes())

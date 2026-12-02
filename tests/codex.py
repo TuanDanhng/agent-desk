@@ -15,6 +15,14 @@ FAKE=r'''#!/usr/bin/python3
 import json,sys,os
 if '--version' in sys.argv:print('codex-cli 1.0.0');sys.exit()
 if sys.argv[1:3]==['login','status']:print('Logged in',file=sys.stderr);sys.exit()
+if 'app-server' in sys.argv:
+ for line in sys.stdin:
+  request=json.loads(line)
+  if request['method']=='initialize': result={}
+  elif request['method']=='model/list': result={'data':[{'model':'test-model','displayName':'Test model','supportedReasoningEfforts':[{'reasoningEffort':'high'}],'defaultReasoningEffort':'high'}],'nextCursor':None}
+  else: continue
+  print(json.dumps({'id':request['id'],'result':result}),flush=True)
+ sys.exit()
 assert 'exec' in sys.argv and '--json' in sys.argv
 assert '--dangerously-bypass-approvals-and-sandbox' not in sys.argv
 prompt=sys.stdin.read();assert prompt.strip() and prompt not in sys.argv
@@ -41,7 +49,7 @@ class CodexTest(unittest.TestCase):
     self.assertTrue(api('codex/status')['authenticated'])
     p=api('projects','POST',{'path':directory});s=api('tasks','POST',{'project_id':p['id'],'title':'Codex'})['session']['id']
     for index in range(2):
-     api(f'sessions/{s}/send','POST',{'prompt':'Hello '+str(index),'engine':'codex','model':'test-model'})
+     api(f'sessions/{s}/send','POST',{'prompt':'Hello '+str(index),'engine':'codex','model':'test-model','effort':'high'})
      deadline=time.monotonic()+15
      while True:
       events=api(f'sessions/{s}/events')
@@ -52,6 +60,8 @@ class CodexTest(unittest.TestCase):
     calls=[json.loads(line) for line in (root/'calls').read_text().splitlines()]
     self.assertEqual(len(calls),2);self.assertIn('resume',calls[1]['args'])
     self.assertTrue(any(a=='test-model' for a in calls[0]['args']))
+    self.assertIn('model_reasoning_effort="high"',calls[0]['args'])
+    self.assertEqual(api('state')['sessions'][0]['effort'],'high')
     self.assertEqual(api('state')['sessions'][0]['engine_mode'],'codex')
     self.assertEqual(api('providers')['protocol'],'responses')
     self.assertEqual(api('providers')['providers'],[])

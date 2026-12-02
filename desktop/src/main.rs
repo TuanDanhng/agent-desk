@@ -146,7 +146,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (server, url) = start_server(port)?;
     let app = tauri::Builder::default()
         .setup(move |app| {
+            let icon = app.default_window_icon().expect("bundled app icon").clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                .icon(icon)?
                 .title("Agent Desk")
                 .inner_size(1200.0, 800.0)
                 .on_navigation(move |url| {

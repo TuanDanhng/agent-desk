@@ -4,7 +4,7 @@
 
 A local-first workspace for coding-agent tasks, conversations, approvals, and Git review.
 
-**Version 0.4.0 · early alpha.** Use your locally installed Claude Code CLI, Codex CLI, or Antigravity `agy` through its official ACP interface; custom endpoint/key/model profiles use Codex's OpenAI Responses-compatible provider interface. The Claude API / SDK engine remains optional. Ubuntu 24.04 amd64 packages bundle the desktop, backend, frontend, and optional SDK runtime, but not a host CLI installation or login. Release assets are published only after package checks; see release notes for the exact verification scope. CLI and SDK lifecycle tests run offline; real-user authentication and paid model execution are not end-to-end verified.
+**Early alpha.** Use the installed Claude Code CLI, Codex CLI, or Antigravity `agy` through ACP. Custom profiles support Anthropic-compatible gateways through Claude CLI and OpenAI Responses-compatible endpoints through Codex. The Claude API / SDK engine remains optional. Ubuntu 24.04 amd64 packages bundle the desktop, backend, frontend, and optional SDK runtime, but not a host CLI installation or login. Release assets are published only after package checks; see release notes for the exact verification scope. CLI and SDK lifecycle tests run offline; real-user authentication and paid model execution are not end-to-end verified.
 
 ![Agent Desk workspace in deterministic demo mode](docs/workspace.png)
 
@@ -60,15 +60,17 @@ The demo makes no network model calls, runs no inspection commands, and modifies
 
 ## Engines and models
 
-Each engine has its own model selector. Claude engines accept CLI/SDK aliases and custom model IDs; listed aliases do not guarantee your account has access. Antigravity model IDs come from the installed `agy models` command and are account-dependent. Codex and custom providers offer Default/custom IDs only; a profile's optional model is the default unless the run overrides it. A blank/default choice otherwise leaves model selection to the engine. Availability checks and model discovery are not proof that a paid request will succeed.
+In **Settings → Appearance**, choose Midnight Mint, Graphite, Warm Light, or High Contrast. Your choice is saved on this device.
+
+Claude shows documented models, aliases and custom IDs. Choose an explicit model to see its documented effort levels; the list does not determine account access. Codex reports its models and supported reasoning levels through `model/list`. Antigravity lists the model variants returned by `agy models`; when a model advertises thinking variants, the chooser maps the reasoning level to the matching variant. **Default** leaves selection to the engine unless a provider profile supplies a default model. Model discovery does not guarantee that a paid request will succeed.
 
 ### Local Codex and custom providers
 
 Install the official Codex CLI and sign in through its own CLI outside Agent Desk, then select **Local Codex CLI**. Agent Desk launches the installed executable with its normal local authentication; it does not extract OAuth tokens or promise subscription entitlement. Set `AGENT_DESK_CODEX_BIN` to an absolute executable path if automatic discovery cannot find it.
 
-For an external or local endpoint, save a provider profile in Settings with its name, base URL, API key, and optional default model, then explicitly select that profile for a run. **This requires the installed Codex CLI and an OpenAI Responses-compatible endpoint**; generic Chat Completions and the Anthropic Messages protocol are not supported by this adapter. Remote endpoints require HTTPS; HTTP is allowed only on loopback. Profile metadata is stored in `providers.json`, while each key is stored separately in Secret Service by profile ID. Saving or selecting a profile makes no automatic provider test request. Explicit runs send prompts and relevant project/tool context to the selected destination; review the displayed endpoint first.
+In **Settings → Custom providers**, choose **Claude CLI** for an Anthropic-compatible gateway or **Codex** for an OpenAI Responses-compatible endpoint. Set the provider's base URL, credential and default model, then explicitly choose the profile in the composer. Claude CLI profiles also accept optional subagent model and context overrides. Keys are stored separately in Secret Service. Saving a profile does not connect to the provider; review the destination before sending.
 
-Codex runs use `workspace-write` sandboxing and `approval_policy="never"`: tools needing approval are denied, not auto-approved. There are no Codex GUI approval cards yet. Codex and provider model selectors offer **Default** or an exact custom model ID, not an invented catalog; a provider's default model applies unless the run overrides it. See [provider setup and boundaries](docs/providers.md).
+Claude gateway mode does not enable project tools or slash commands. Codex runs use `workspace-write` sandboxing and `approval_policy="never"`: tools needing approval are denied, not auto-approved. See [provider setup and boundaries](docs/providers.md).
 
 ### Local Antigravity CLI (ACP)
 

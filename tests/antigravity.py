@@ -14,7 +14,7 @@ ROOT=Path(__file__).resolve().parents[1]
 FAKE=r'''#!/usr/bin/python3
 import json,sys
 if 'models' in sys.argv:
- print('gemini-test\tGemini Test');sys.exit()
+ print('gemini-test-high\tGemini Test (High)');sys.exit()
 if '--version' in sys.argv:
  print('1.0.0');sys.exit()
 assert sys.argv[1]=='acp'
@@ -22,9 +22,9 @@ def send(value): print(json.dumps(value),flush=True)
 for line in sys.stdin:
  m=json.loads(line);method=m.get('method');rid=m.get('id')
  if method=='initialize':send({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True},'authMethods':[]}})
- elif method in ('session/new','session/load'):send({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'agy-test-session','models':{'currentModelId':'gemini-test','availableModels':[{'modelId':'gemini-test','name':'Gemini Test'}]}}})
+ elif method in ('session/new','session/load'):send({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'agy-test-session','models':{'currentModelId':'gemini-test-high','availableModels':[{'modelId':'gemini-test-high','name':'Gemini Test (High)'}]}}})
  elif method=='session/set_model':
-  assert m['params']['modelId']=='gemini-test'
+  assert m['params']['modelId']=='gemini-test-high'
   send({'jsonrpc':'2.0','id':rid,'result':{}})
  elif method=='session/prompt':
   prompt_id=rid
@@ -49,9 +49,9 @@ class AntigravityTest(unittest.TestCase):
      req=urllib.request.Request(address+'/api/'+path,method=method,data=None if data is None else json.dumps(data).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
      with urllib.request.urlopen(req,timeout=15) as response:return json.load(response)
     self.assertTrue(api('agy/status')['installed'])
-    self.assertEqual(api('models?engine=agy')['models'][0]['id'],'gemini-test')
+    self.assertEqual(api('models?engine=agy')['models'][-1]['effort_levels'],['high'])
     project=api('projects','POST',{'path':directory});created=api('tasks','POST',{'project_id':project['id'],'title':'ACP test'});sid=created['session']['id']
-    api(f'sessions/{sid}/send','POST',{'prompt':'Inspect','engine':'agy','model':'gemini-test'})
+    api(f'sessions/{sid}/send','POST',{'prompt':'Inspect','engine':'agy','model':'gemini-test','effort':'high'})
     deadline=time.monotonic()+15;answered=False
     while True:
      events=api(f'sessions/{sid}/events')

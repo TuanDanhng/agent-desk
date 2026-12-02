@@ -325,17 +325,71 @@ impl Stream {
     }
 }
 
+pub type Selection = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<(crate::providers::Provider, String)>,
+);
+
 pub async fn run(
     app: &App,
     id: &str,
     path: &str,
     prompt: &str,
-    resume: Option<String>,
-    model: Option<String>,
+    selection: Selection,
     rx: mpsc::Receiver<Value>,
 ) -> Result<bool, String> {
-    let binary = available()?;
-    run_binary(app, id, path, prompt, (resume, model), rx, &binary).await
+    let binary = if selection.3.is_some() {
+        discover()?
+    } else {
+        available()?
+    };
+    run_binary(app, id, path, prompt, selection, rx, &binary).await
+}
+
+fn configure(
+    cmd: &mut Command,
+    effort: Option<&str>,
+    gateway: Option<&(crate::providers::Provider, String)>,
+) {
+    if let Some(effort) = effort {
+        cmd.arg("--effort")
+            .arg(effort)
+            .env("CLAUDE_CODE_EFFORT_LEVEL", effort);
+    }
+    if let Some((profile, token)) = gateway {
+        cmd.args([
+            "--safe-mode",
+            "--setting-sources",
+            "",
+            "--strict-mcp-config",
+            "--tools",
+            "",
+            "--disable-slash-commands",
+        ]);
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_API_KEY_FILE",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+        ] {
+            cmd.env_remove(name);
+        }
+        cmd.env("ANTHROPIC_BASE_URL", &profile.endpoint)
+            .env("ANTHROPIC_AUTH_TOKEN", token)
+            .env("ANTHROPIC_MODEL", &profile.model);
+        if let Some(value) = &profile.options.subagent_model {
+            cmd.env("CLAUDE_CODE_SUBAGENT_MODEL", value);
+        }
+        if let Some(value) = profile.options.context_tokens {
+            cmd.env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", value.to_string());
+        }
+    }
 }
 
 async fn run_binary(
@@ -343,13 +397,17 @@ async fn run_binary(
     id: &str,
     path: &str,
     prompt: &str,
-    (resume, model): (Option<String>, Option<String>),
+    selection: Selection,
     mut rx: mpsc::Receiver<Value>,
     binary: &Path,
 ) -> Result<bool, String> {
-    let mut child = command(binary, path, resume.as_deref(), model.as_deref())
-        .spawn()
-        .map_err(|_| "Could not start Claude CLI")?;
+    let (resume, model, effort, gateway) = selection;
+    let effective_model = model
+        .as_deref()
+        .or_else(|| gateway.as_ref().map(|(p, _)| p.model.as_str()));
+    let mut cmd = command(binary, path, resume.as_deref(), effective_model);
+    configure(&mut cmd, effort.as_deref(), gateway.as_ref());
+    let mut child = cmd.spawn().map_err(|_| "Could not start Claude CLI")?;
     let mut input = child.stdin.take().ok_or("CLI stdin unavailable")?;
     let prompt = prompt.to_owned();
     // Write concurrently so large prompts cannot block stream consumption or Stop.
@@ -382,7 +440,12 @@ async fn run_binary(
     });
     let mut state = Stream::default();
     let result = async {
-        app.store.event(id.into(), "system", json!({"text":"Using your installed Claude CLI and its normal authentication/configuration. Tools needing a permission prompt are denied automatically; GUI approvals are unavailable in CLI mode."})).await?;
+        let notice = if gateway.is_some() {
+            "Using the selected gateway through Claude CLI. Project tools and slash commands are unavailable in gateway mode."
+        } else {
+            "Using your installed Claude CLI and its normal authentication/configuration. Tools needing a permission prompt are denied automatically; GUI approvals are unavailable in CLI mode."
+        };
+        app.store.event(id.into(), "system", json!({"text":notice})).await?;
         loop {
             tokio::select! {
                 cmd = rx.recv() => {
@@ -393,7 +456,8 @@ async fn run_binary(
                 }
                 event = events.recv() => {
                     let Some(event) = event else { break; };
-                    let m = event?;
+                    let mut m = event?;
+                    crate::codex::redact(&mut m, gateway.as_ref().map(|(_, key)| key.as_str()));
                     if let Some(sid) = m["session_id"].as_str() {
                         let sid = sid.to_owned(); let id = id.to_owned();
                         app.store.run(move |c| { c.execute("UPDATE sessions SET engine_session_id=?2 WHERE id=?1", rusqlite::params![id,sid]).map_err(err)?; Ok(()) }).await?;
@@ -422,6 +486,57 @@ async fn run_binary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gateway_options_are_child_only_and_do_not_put_token_in_arguments() {
+        let mut cmd = command(
+            Path::new("/usr/bin/claude"),
+            "/tmp",
+            None,
+            Some("gateway-model"),
+        );
+        let profile = crate::providers::Provider {
+            id: "profile".into(),
+            name: "Example".into(),
+            endpoint: "https://example.invalid".into(),
+            model: "gateway-model".into(),
+            key_configured: true,
+            options: crate::providers::RuntimeOptions {
+                runtime: crate::providers::Runtime::ClaudeCli,
+                subagent_model: Some("helper-model".into()),
+                context_tokens: Some(1_000_000),
+            },
+        };
+        configure(&mut cmd, None, Some(&(profile, "synthetic-token".into())));
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains("synthetic-token"))
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--tools" && pair[1].is_empty())
+        );
+        let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        for (name, expected) in [
+            ("ANTHROPIC_BASE_URL", "https://example.invalid"),
+            ("ANTHROPIC_AUTH_TOKEN", "synthetic-token"),
+            ("ANTHROPIC_MODEL", "gateway-model"),
+            ("CLAUDE_CODE_SUBAGENT_MODEL", "helper-model"),
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "1000000"),
+        ] {
+            assert_eq!(
+                env.get(std::ffi::OsStr::new(name)).copied().flatten(),
+                Some(std::ffi::OsStr::new(expected))
+            );
+        }
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("ANTHROPIC_API_KEY")),
+            Some(&None)
+        );
+        assert!(!env.contains_key(std::ffi::OsStr::new("CLAUDECODE")));
+    }
+
     #[test]
     fn auth_is_tristate_and_ignores_private_fields() {
         assert_eq!(
@@ -558,7 +673,16 @@ printf '%s\n' '{"type":"result","is_error":true,"errors":["fake failure"]}'
         let task = app.store.task(p.id, "test".into()).await.unwrap();
         let id = task["session"]["id"].as_str().unwrap();
         let (_tx, rx) = mpsc::channel(2);
-        let result = run_binary(&app, id, "/tmp", "test", (None, None), rx, &file).await;
+        let result = run_binary(
+            &app,
+            id,
+            "/tmp",
+            "test",
+            (None, None, None, None),
+            rx,
+            &file,
+        )
+        .await;
         assert_eq!(result.unwrap_err(), "fake failure");
         let events = app.store.events(id.into(), 0).await.unwrap();
         assert!(

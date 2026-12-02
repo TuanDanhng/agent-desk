@@ -31,12 +31,22 @@ try {
   if (await page.getByRole('dialog').isVisible()) {
     await page.getByRole('button', { name: 'Done', exact: true }).click();
   }
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByLabel('Workspace theme').selectOption('warm-light');
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'warm-light');
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
   await page.getByRole('button', { name: 'Add your first project' }).click();
   await page.getByLabel('Project path').fill(project);
   await page.getByRole('dialog').getByRole('button', { name: 'Add project', exact: true }).click();
   await page.getByRole('button', { name: '+ New task', exact: true }).click();
   await page.getByLabel('Task title').fill('Verify local workflow');
   await page.getByRole('button', { name: 'Create task', exact: true }).click();
+  await page.getByLabel('Engine', { exact: true }).selectOption('cli');
+  await page.getByLabel('Model', { exact: true }).selectOption('claude-opus-5-5');
+  await page.getByLabel('Reasoning', { exact: true }).selectOption('medium');
+  await page.getByLabel('Model', { exact: true }).selectOption('claude-opus-4-6');
+  assert.equal(await page.getByLabel('Reasoning', { exact: true }).inputValue(), '');
+  assert.equal(await page.locator('#effort option[value="xhigh"]').count(), 0);
   await page.getByLabel('Engine', { exact: true }).selectOption('demo');
   const input = page.getByLabel('Message for this session');
   await input.fill('Xin chào, kiểm tra phê duyệt 🧪');
@@ -49,6 +59,7 @@ try {
   await page.waitForTimeout(900);
   await page.reload();
   await page.getByRole('button', { name: 'Settings', exact: true }).waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'warm-light');
   if (await page.getByRole('dialog').isVisible()) {
     await page.getByRole('button', { name: 'Done', exact: true }).click();
   }

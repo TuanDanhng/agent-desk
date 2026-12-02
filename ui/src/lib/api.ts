@@ -56,7 +56,7 @@ export const api = {
   project: (path: string) => request<Project>('/projects', 'POST', { path }),
   task: (project_id: string, title: string) => request<{ task: Task; session: Session }>('/tasks', 'POST', { project_id, title }),
   events: (id: string, after: number) => request<Event[]>(sessionPath(id) + '/events?after=' + after),
-  send: (id: string, prompt: string, engine: Engine, model = '', providerId = '') => request(sessionPath(id) + '/send', 'POST', sendPayload(prompt, engine, model, providerId)),
+  send: (id: string, prompt: string, engine: Engine, model = '', providerId = '', effort = '') => request(sessionPath(id) + '/send', 'POST', sendPayload(prompt, engine, model, providerId, effort)),
   stop: (id: string) => request(sessionPath(id) + '/stop', 'POST'),
   approval: (id: string, request_id: string, allow: boolean) => request(sessionPath(id) + '/approval', 'POST', { request_id, allow }),
   draft: (id: string, draft: string) => request(sessionPath(id) + '/draft', 'PUT', { draft }),

@@ -63,7 +63,7 @@ Removal preserves workspace data and provider metadata under `${XDG_DATA_HOME:-$
 - `/usr/lib/agent-desk/ui`: production, prebuilt web UI.
 - `/usr/lib/agent-desk/bridge`: bridge source, lockfile and production dependencies, including the Linux SDK executable.
 - `/usr/lib/agent-desk/node`: the actual Node executable copied from the build environment, not a version-manager wrapper or symlink.
-- `/usr/share/applications/agent-desk.desktop` and `/usr/share/icons/hicolor/scalable/apps/agent-desk.svg`: desktop integration.
+- `/usr/share/applications/dev.agentdesk.desktop` and `/usr/share/icons/hicolor/scalable/apps/agent-desk.svg`: desktop integration.
 
 The launcher sets `AGENT_DESK_SERVER_BINARY`, `AGENT_DESK_UI`, `AGENT_DESK_BRIDGE`, and `AGENT_DESK_NODE` to absolute installed paths, and prepends the private runtime directory to `PATH`. Launching from a menu or unrelated working directory therefore works without a developer shell environment. The private Node does not replace `/usr/bin/node`. Distro shared libraries are **not** bundled: `dpkg-shlibdeps` computes Ubuntu package dependencies for all executable ELF payloads, including Node and SDK executables.
 

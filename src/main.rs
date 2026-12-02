@@ -1,4 +1,5 @@
 mod agy;
+mod catalog;
 mod cli;
 mod codex;
 mod engine;
@@ -151,19 +152,10 @@ struct ModelsQuery {
     engine: String,
 }
 async fn models(Query(query): Query<ModelsQuery>) -> Result<Json<Value>> {
-    match query.engine.as_str() {
-        "agy" => match agy::models().await {
-            Ok(models) => Ok(Json(json!({"models":models,"source":"cli","error":null}))),
-            Err(_) => Ok(Json(
-                json!({"models":[],"source":"cli","error":"Could not list Antigravity models. Verify agy installation and sign-in outside the app."}),
-            )),
-        },
-        "codex" | "provider" => Ok(Json(json!({"models":[],"source":"aliases","error":null}))),
-        "cli" | "claude" => Ok(Json(
-            json!({"models":[{"id":"opus","name":"Opus (alias)"},{"id":"sonnet","name":"Sonnet (alias)"},{"id":"haiku","name":"Haiku (alias)"}],"source":"aliases","error":null}),
-        )),
-        _ => Err("Unknown engine for model discovery".to_string().into()),
+    if !["agy", "codex", "cli", "claude", "provider"].contains(&query.engine.as_str()) {
+        return Err("Unknown engine for model discovery".to_string().into());
     }
+    Ok(Json(catalog::models(&query.engine).await))
 }
 
 async fn health(State(a): State<App>) -> Json<Value> {
@@ -293,6 +285,7 @@ struct SendInput {
     model: Option<String>,
     #[serde(default)]
     provider_id: Option<String>,
+    effort: Option<String>,
 }
 async fn send(
     State(a): State<App>,
@@ -317,7 +310,8 @@ async fn send(
     if p.engine == "provider" && p.provider_id.as_deref().is_none_or(str::is_empty) {
         return Err("Select an external provider profile".to_string().into());
     }
-    engine::start(a, id, p.prompt, p.engine, p.model, p.provider_id).await?;
+    catalog::validate_effort(&p.engine, p.model.as_deref(), p.effort.as_deref()).await?;
+    engine::start(a, id, p.prompt, p.engine, p.model, p.provider_id, p.effort).await?;
     Ok(Json(json!({"ok":true})))
 }
 async fn control(a: App, id: String, message: Value) -> Result<Json<Value>> {
