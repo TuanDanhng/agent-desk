@@ -29,6 +29,7 @@ A local-first workspace for coding-agent tasks, conversations, approvals, and Gi
 
 End users do not need npm, Rust, or a source build.
 
+- **APT preview channel:** [add the signed repository once](docs/apt.md), then update with `sudo apt update && sudo apt install --only-upgrade agent-desk`.
 - **Ubuntu 24.04 amd64 desktop:** download the `.deb` from [Releases](https://github.com/TuanDanhng/agent-desk/releases), install it, and launch **Agent Desk** from Applications. See [Ubuntu installation](docs/ubuntu.md). A package is available only after its release build and installation checks pass.
 - **Docker:** use the container distribution with a persistent data volume and an explicitly mounted project folder. See [Docker guide](docs/docker.md). Tools run inside the container, not directly on the host.
 
