@@ -1,4 +1,4 @@
-import type { State, Health, Event, Review, Project, Task, Session } from './types';
+import type { State, Health, Settings, Event, Review, Project, Task, Session } from './types';
 
 declare global { interface Window { __AGENT_DESK_API__?: string } }
 // Optional runtime override must be same-origin or loopback; never send the token elsewhere.
@@ -29,6 +29,8 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
   });
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) throw new Error('Access denied. Open the token URL printed by the backend to reconnect.');
+    // A settings error must never echo a submitted credential back into the UI.
+    if (path === '/settings' && method === 'PUT') throw new Error(`Could not save settings (${response.status}). Please try again.`);
     const detail = await response.text();
     throw new Error(`${method} ${path}: ${response.status} ${detail.slice(0, 250)}`);
   }
@@ -40,6 +42,8 @@ const sessionPath = (id: string) => '/sessions/' + encodeURIComponent(id);
 export const api = {
   state: () => request<State>('/state'),
   health: () => request<Health>('/health'),
+  settings: () => request<Settings>('/settings'),
+  saveSettings: (api_key: string) => request<void>('/settings', 'PUT', { api_key }),
   project: (path: string) => request<Project>('/projects', 'POST', { path }),
   task: (project_id: string, title: string) => request<{ task: Task; session: Session }>('/tasks', 'POST', { project_id, title }),
   events: (id: string, after: number) => request<Event[]>(sessionPath(id) + '/events?after=' + after),

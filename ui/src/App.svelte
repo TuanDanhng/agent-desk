@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { api } from './lib/api';
-  import type { State, Event, Health, Review, Task } from './lib/types';
+  import type { State, Event, Health, Settings, Review, Task } from './lib/types';
   import { messages, draftWriter, isSendShortcut } from './lib/logic.mjs';
   import Markdown from './Markdown.svelte';
 
@@ -12,7 +12,15 @@
   let error = '';
   let eventError = '';
   let busy = false;
-  let engine: 'demo' | 'claude' = 'demo';
+  let engine: 'demo' | 'claude' = 'claude';
+  let settingsDialog: HTMLDialogElement;
+  let settings: Settings | null = null;
+  let apiKey = '';
+  let settingsLoading = false;
+  let settingsSaving = false;
+  let settingsError = '';
+  let settingsNotice = '';
+  let firstConnection = true;
   let events: Record<string, Event[]> = {};
   let drafts: Record<string, string> = {};
   let dirty = new Set<string>();
@@ -76,9 +84,47 @@
   }
   async function connect() {
     loading = true;
-    try { await Promise.all([refresh(), api.health().then((value) => { health = value; })]); error = ''; }
+    try {
+      await Promise.all([refresh(), api.health().then((value) => { health = value; })]);
+      error = '';
+      if (firstConnection) {
+        firstConnection = false;
+        if (!health?.engine_available) void openSettings();
+      }
+    }
     catch (e) { error = message(e); }
     finally { loading = false; }
+  }
+  async function openSettings() {
+    apiKey = ''; settingsError = ''; settingsNotice = ''; settings = null;
+    settingsDialog.showModal();
+    await loadSettings();
+  }
+  async function loadSettings() {
+    settingsLoading = true; settingsError = '';
+    try { settings = await api.settings(); }
+    catch { settingsError = 'Could not load settings. Check the backend connection and try again.'; }
+    finally { settingsLoading = false; }
+  }
+  async function saveSettings(remove = false) {
+    if (settingsSaving || settingsLoading || (!remove && !apiKey.trim())) return;
+    settingsSaving = true; settingsError = ''; settingsNotice = '';
+    let saved = false;
+    try {
+      await api.saveSettings(remove ? '' : apiKey.trim());
+      saved = true;
+      apiKey = '';
+      const [nextSettings, nextHealth] = await Promise.all([api.settings(), api.health()]);
+      settings = nextSettings; health = nextHealth;
+      if (!remove && nextHealth.engine_available) engine = 'claude';
+      settingsNotice = remove
+        ? 'Saved key removed. An environment key may still keep Claude available.'
+        : nextHealth.engine_available ? 'API key saved. Claude is ready to use.' : 'API key saved. Claude is not ready yet; check the engine status below.';
+    } catch {
+      settingsError = saved
+        ? 'Settings were saved, but the status could not be refreshed. Reopen settings to check the connection.'
+        : 'Could not save settings. Check the backend connection and try again.';
+    } finally { apiKey = ''; settingsSaving = false; }
   }
   function choose(id: string) {
     if (id === selected) return;
@@ -214,7 +260,7 @@
 
 <div class="workspace">
   <aside class="sidebar" aria-label="Workspace navigation">
-    <div class="brand"><span class="brand-mark">a</span><div>agent desk<small>LOCAL WORKSPACE</small></div></div>
+    <div class="brand"><img class="brand-mark" src="/logo.svg" alt="" /><div>agent desk<small>LOCAL WORKSPACE</small></div></div>
     <div class="section-heading"><span>Projects</span><button class="icon-button" aria-label="Add project" onclick={() => openForm('project')}>+</button></div>
     {#if loading && !state.projects.length}<p class="muted sidebar-note">Connecting to workspace…</p>{/if}
     {#each state.projects as p}
@@ -235,7 +281,8 @@
   </aside>
 
   <main>
-    <header class="topbar"><div class="breadcrumbs">{project?.name ?? 'Your workspace'}<span>/</span><strong>{task?.title ?? 'Overview'}</strong></div><span class="local-label">LOCAL ONLY</span></header>
+    <header class="topbar"><div class="breadcrumbs">{project?.name ?? 'Your workspace'}<span>/</span><strong>{task?.title ?? 'Overview'}</strong></div><div class="topbar-actions"><span class="local-label">LOCAL ONLY</span><button onclick={() => { void openSettings(); }}>Settings</button></div></header>
+    {#if health && !health.engine_available}<div class="setup-banner"><span>Connect Claude to start real work. Demo is an optional simulation.</span><button onclick={() => { void openSettings(); }}>Configure Claude</button></div>{/if}
     {#if error}<div class="error-banner" role="alert"><span>{error}</span><button onclick={() => { void connect(); }}>Reconnect</button><button class="quiet" aria-label="Dismiss error" onclick={() => error = ''}>×</button></div>{/if}
     {#if session && task}
       <div class="session-header"><div><div class="eyebrow">WORK SESSION</div><h1>{task.title}</h1><div class="session-meta"><span class="status-dot {session.status}"></span>{session.status.replace('_', ' ')}<span>·</span><span>{new Date(session.created_at).toLocaleString()}</span></div></div><div class="header-actions"><label class="sr-only" for="task-status">Task status</label><select id="task-status" value={task.status} disabled={busy} onchange={(e) => changeStatus(e.currentTarget.value as Task['status'])}><option value="todo">To do</option><option value="in_progress">In progress</option><option value="review">Review</option><option value="done">Done</option></select><button class:chosen={reviewOpen} onclick={() => { reviewOpen = !reviewOpen; if (reviewOpen) void loadReview(); }}>Review changes</button></div></div>
@@ -263,8 +310,8 @@
           {#if newOutput}<button class="new-output" onclick={scrollBottom}>New output ↓</button>{/if}
           <form class="composer" onsubmit={(e) => { e.preventDefault(); void send(); }}>
             <label class="sr-only" for="prompt">Message for this session</label><textarea id="prompt" placeholder="Describe what you want to work on…" value={drafts[selected] ?? ''} oninput={(e) => editDraft(e.currentTarget.value)} oncompositionstart={() => composing = true} oncompositionend={() => composing = false} onkeydown={(e) => { if (isSendShortcut(e) && !composing) { e.preventDefault(); void send(); } }} rows="3"></textarea>
-            <div class="composer-toolbar"><div class="engine-select"><label for="engine">Engine</label><select id="engine" bind:value={engine} disabled={active || busy}><option value="demo">Demo · no AI</option><option value="claude" disabled={!health?.engine_available}>Claude{!health?.engine_available ? ' · unavailable' : ''}</option></select></div><div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || (engine === 'claude' && !health?.engine_available)}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div></div>
-            {#if !health?.engine_available}<small class="engine-hint">Claude requires an engine configured on the backend. Demo remains available.</small>{/if}
+            <div class="composer-toolbar"><div class="engine-select"><label for="engine">Engine</label><select id="engine" bind:value={engine} disabled={active || busy}><option value="claude">Claude{!health?.engine_available ? ' · setup required' : ''}</option><option value="demo">Demo · simulation, no AI</option></select></div><div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || (engine === 'claude' && !health?.engine_available)}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div></div>
+            {#if !health?.engine_available}<small class="engine-hint">Claude needs configuration. <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Configure Claude</button> Or select Demo for a simulation.</small>{/if}
           </form>
         </section>
         {#if reviewOpen}<aside class="review-panel" aria-label="Git review"><div class="review-heading"><h2>Working tree</h2><button class="quiet" disabled={reviewLoading} onclick={loadReview}>Refresh</button><button class="quiet" aria-label="Close review" onclick={() => reviewOpen = false}>×</button></div><p class="review-warning">Raw repository diff. The baseline may include existing changes; this view does not attribute changes to this session.</p>{#if reviewLoading}<p class="muted">Reading git changes…</p>{:else if reviewError}<p class="event-error" role="alert">{reviewError}</p>{:else if review}<dl><dt>Baseline</dt><dd>{review.baseline}</dd><dt>Current</dt><dd>{review.current}</dd></dl><h3>Raw diff</h3><pre class="diff">{review.diff || 'No tracked changes reported.'}</pre><h3>Untracked files</h3>{#if review.untracked.length}<ul>{#each review.untracked as file}<li><code>{file}</code></li>{/each}</ul>{:else}<p class="muted">No untracked files reported.</p>{/if}{/if}</aside>{/if}
@@ -274,5 +321,26 @@
 
   <aside class="attention" aria-label="Needs attention"><div class="section-heading"><span>Needs attention</span><span class="count">{attention.length + reviewTasks.length}</span></div><p class="muted attention-intro">The things that need a human.</p>{#each attention as s}{@const t = state.tasks.find((t) => t.id === s.task_id)}<button class="attention-card" onclick={() => choose(s.id)}><span class="attention-tag" class:failed={s.status === 'failed'}>{s.status === 'waiting_approval' ? 'Approval needed' : 'Session failed'}</span><strong>{t?.title ?? 'Session'}</strong><small>{s.status === 'failed' ? 'Open session to inspect the error' : 'Review the requested tool'}</small><span class="card-arrow">↗</span></button>{/each}{#each reviewTasks as t}<button class="attention-card" disabled={!taskSession(t.id)} onclick={() => { const id = taskSession(t.id); if (id) { choose(id); reviewOpen = true; void loadReview(); } }}><span class="attention-tag review-tag">Ready for review</span><strong>{t.title}</strong><small>Inspect the working tree</small><span class="card-arrow">↗</span></button>{/each}{#if !attention.length && !reviewTasks.length}<div class="all-clear"><span>✓</span><strong>All clear</strong><p>Approvals, failed sessions, and<br />tasks in review will appear here.</p></div>{/if}<div class="attention-footer">You stay in control.<br /><span>Review, approve, then move forward.</span></div></aside>
 </div>
+
+<dialog class="settings-dialog" bind:this={settingsDialog} aria-labelledby="settings-title" aria-describedby="settings-description" oncancel={(e) => { if (settingsSaving) e.preventDefault(); }} onclose={() => { apiKey = ''; }}>
+  <form onsubmit={(e) => { e.preventDefault(); void saveSettings(); }}>
+    <div class="dialog-heading"><h2 id="settings-title">Connect your workspace</h2><button type="button" class="quiet" disabled={settingsSaving} aria-label="Close settings" onclick={() => settingsDialog.close()}>×</button></div>
+    <p id="settings-description" class="muted">Use your Anthropic API key to run Claude. You can configure it here without opening a terminal.</p>
+    {#if settingsLoading}<p class="muted" role="status">Loading engine settings…</p>{/if}
+    {#if settings}
+      <div class="settings-status"><span class="status-dot" class:running={health?.engine_available}></span><strong>{health?.engine_available ? 'Claude is ready' : 'Claude needs setup'}</strong><span>{settings.api_key_configured ? 'API key configured' : 'No API key configured'}</span></div>
+      {#if !settings.bridge_installed}<p class="event-error">The Claude engine bridge is missing from this installation. An API key alone will not enable Claude. Repair or reinstall Agent Desk.</p>{/if}
+    {/if}
+    <label for="api-key">Anthropic API key</label>
+    <input id="api-key" name="api-key" type="password" bind:value={apiKey} autocomplete="off" autocapitalize="none" spellcheck={false} aria-describedby="key-storage-warning key-help" placeholder="Enter your API key" disabled={settingsSaving || settingsLoading || !settings} />
+    <p id="key-help" class="muted settings-help">{settings?.api_key_configured ? 'A key is already configured. Enter a new key to replace the saved key.' : 'Your key is never displayed or stored in browser storage.'} API usage is billed to your Anthropic account.</p>
+    <p id="key-storage-warning" class="storage-warning"><strong>Local plaintext storage</strong>The backend saves this key in a local file with owner-only permissions (0600). It is not encrypted and does not use your system keyring. Only save a key on a machine you trust.</p>
+    <p class="muted settings-help">Removing the saved key does not remove an environment key. Claude may remain available if one is configured.</p>
+    {#if settings}<div class="settings-logs"><span>Diagnostic logs</span><code>{settings.log_directory}</code></div>{/if}
+    {#if settingsError}<p class="event-error" role="alert">{settingsError}</p>{#if !settings}<button type="button" disabled={settingsLoading || settingsSaving} onclick={() => { void loadSettings(); }}>Retry connection</button>{/if}{/if}
+    {#if settingsNotice}<p class="settings-success" role="status">{settingsNotice}</p>{/if}
+    <div class="dialog-actions settings-actions"><button type="button" disabled={settingsSaving || settingsLoading || !settings} onclick={() => { void saveSettings(true); }}>Remove saved key</button><button type="button" disabled={settingsSaving} onclick={() => settingsDialog.close()}>Done</button><button class="primary" type="submit" disabled={settingsSaving || settingsLoading || !settings || !apiKey.trim()}>{settingsSaving ? 'Saving…' : 'Save key'}</button></div>
+  </form>
+</dialog>
 
 <dialog bind:this={dialog} oncancel={(e) => { if (formBusy) e.preventDefault(); }}><form onsubmit={submitForm}><div class="dialog-heading"><h2>{formKind === 'project' ? 'Add a project' : 'Create a task'}</h2><button type="button" class="quiet" disabled={formBusy} aria-label="Close dialog" onclick={() => dialog.close()}>×</button></div>{#if formKind === 'project'}<p class="muted">Use an absolute path on the backend machine.</p><label for="project-path">Project path</label><input id="project-path" bind:value={projectPath} required placeholder="/path/to/your/project" disabled={formBusy} />{:else}<label for="task-project">Project</label><select id="task-project" bind:value={projectId} required disabled={formBusy}>{#each state.projects as p}<option value={p.id}>{p.name}</option>{/each}</select><label for="task-title">Task title</label><input id="task-title" bind:value={taskTitle} required maxlength="300" placeholder="What would you like to build?" disabled={formBusy} />{/if}{#if formError}<p class="event-error" role="alert">{formError}</p>{/if}<div class="dialog-actions"><button type="button" disabled={formBusy} onclick={() => dialog.close()}>Cancel</button><button class="primary" disabled={formBusy || (formKind === 'project' ? !projectPath.trim() : !taskTitle.trim() || !projectId)}>{formBusy ? 'Creating…' : formKind === 'project' ? 'Add project' : 'Create task'}</button></div></form></dialog>
