@@ -16,6 +16,12 @@ with tempfile.TemporaryDirectory(prefix="agent-desk-desktop-") as temp:
            if not key.startswith("AGENT_DESK_") and key != "ANTHROPIC_API_KEY"}
     env.update(AGENT_DESK_DATA=temp, AGENT_DESK_PORT=str(port), PATH="/usr/bin:/bin")
     wm = subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Wait for the WM to claim the display before Tauri maps its first window.
+    # Mapping concurrently races under Xvfb and can leave the window unmanaged.
+    wm_deadline = time.monotonic() + 10
+    while subprocess.run(["wmctrl", "-m"], capture_output=True).returncode != 0:
+        assert wm.poll() is None and time.monotonic() < wm_deadline, "Window manager startup failed"
+        time.sleep(0.1)
     app = subprocess.Popen(["/usr/bin/agent-desk"], env=env, cwd="/tmp",
                            stdout=subprocess.DEVNULL)
     backend_pid = None
