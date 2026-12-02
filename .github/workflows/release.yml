@@ -37,7 +37,15 @@ jobs:
           sudo apt-get install -y xvfb openbox wmctrl ./dist/agent-desk_*_amd64.deb
           desktop-file-validate /usr/share/applications/agent-desk.desktop
           test -f /usr/share/icons/hicolor/scalable/apps/agent-desk.svg
-          # A real WebKit window, with no terminal credentials or Node on PATH.
+          # Real Secret Service, never the runner's login keyring. Password is test-only.
+          TEST_HOME=$(mktemp -d)
+          trap 'rm -rf "$TEST_HOME"' EXIT
+          mkdir -m700 "$TEST_HOME/runtime"
+          HOME="$TEST_HOME" XDG_DATA_HOME="$TEST_HOME/data" XDG_CONFIG_HOME="$TEST_HOME/config" XDG_RUNTIME_DIR="$TEST_HOME/runtime" AGENT_DESK_TEST_SECRET_SERVICE=1 dbus-run-session -- bash -euc '
+            printf "%s\n" "agent-desk-ci-test-password" | gnome-keyring-daemon --unlock --components=secrets
+            python3 -I desktop/verify-package.py dist/agent-desk_*_amd64.deb --secret-service
+          '
+          # A real WebKit window, with no terminal credentials, keyring or Node on PATH.
           xvfb-run -a python3 -I desktop/smoke-installed.py
           sudo apt-get remove -y agent-desk
           test ! -e /usr/bin/agent-desk

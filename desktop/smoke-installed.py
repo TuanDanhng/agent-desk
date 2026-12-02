@@ -13,8 +13,15 @@ with tempfile.TemporaryDirectory(prefix="agent-desk-desktop-") as temp:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith("AGENT_DESK_") and key != "ANTHROPIC_API_KEY"}
-    env.update(AGENT_DESK_DATA=temp, AGENT_DESK_PORT=str(port), PATH="/usr/bin:/bin")
+           if not key.startswith("AGENT_DESK_")
+           and key not in {"ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_FILE"}}
+    # Prove a missing session keyring does not stop the no-key desktop opening.
+    # This process must never access the host/runner's login keyring.
+    env.update(AGENT_DESK_DATA=temp, AGENT_DESK_PORT=str(port), PATH="/usr/bin:/bin",
+               DBUS_SESSION_BUS_ADDRESS="unix:path=" + temp + "/no-session-bus",
+               HOME=temp, XDG_DATA_HOME=temp + "/data",
+               XDG_CONFIG_HOME=temp + "/config", XDG_RUNTIME_DIR=temp + "/runtime")
+    Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
     wm = subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # Wait for the WM to claim the display before Tauri maps its first window.
     # Mapping concurrently races under Xvfb and can leave the window unmanaged.

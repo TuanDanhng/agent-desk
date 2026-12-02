@@ -34,6 +34,7 @@ COPY --from=bridge-build /build/bridge/ /opt/agent-desk/bridge/
 ENV NODE_ENV=production \
     HOME=/data/home \
     AGENT_DESK_DATA=/data/app \
+    AGENT_DESK_CREDENTIAL_STORE=environment \
     AGENT_DESK_UI=/opt/agent-desk/ui \
     AGENT_DESK_BRIDGE=/opt/agent-desk/bridge/src/index.mjs \
     AGENT_DESK_BIND=0.0.0.0 \

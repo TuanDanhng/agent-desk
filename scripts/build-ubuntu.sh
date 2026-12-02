@@ -83,7 +83,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: Agent Desk contributors <noreply@example.invalid>
 Installed-Size: $SIZE
-Depends: $DEPS, ca-certificates, git
+Depends: $DEPS, ca-certificates, git, libsecret-tools, gnome-keyring, dbus-user-session
 Description: Local task and session workspace for coding agents
  Agent Desk packages its Tauri desktop, local server, UI, bridge and Node runtime.
  Built for Ubuntu 24.04 amd64. No user-installed Node or npm is required.

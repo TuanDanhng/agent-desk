@@ -6,11 +6,11 @@ You do **not** need Rust, Node.js, or npm on the host. The multi-stage Dockerfil
 
 ## Load a prebuilt image
 
-For a release that provides `agent-desk_0.1.0_linux_amd64.docker.tar.gz`, download that archive and its accompanying SHA-256 checksum file from the release. This archive is for Linux amd64; do not assume it supports arm64. Verify the checksum, then load the image:
+For a release that provides `agent-desk_0.1.1_linux_amd64.docker.tar.gz`, download that archive and its accompanying SHA-256 checksum file from the release. This archive is for Linux amd64; do not assume it supports arm64. Verify the checksum, then load the image:
 
 ```bash
-sha256sum --check agent-desk_0.1.0_linux_amd64.docker.tar.gz.sha256
-gzip -dc agent-desk_0.1.0_linux_amd64.docker.tar.gz | docker load
+sha256sum --check agent-desk_0.1.1_linux_amd64.docker.tar.gz.sha256
+gzip -dc agent-desk_0.1.1_linux_amd64.docker.tar.gz | docker load
 mkdir -p projects
 docker run -d --name agent-desk --init \
   --cap-drop ALL --security-opt no-new-privileges:true \
@@ -18,11 +18,11 @@ docker run -d --name agent-desk --init \
   -p 127.0.0.1:4317:4317 \
   --mount type=volume,source=agent-desk-data,target=/data \
   --mount type=bind,source="$(pwd)/projects",target=/projects \
-  agent-desk:0.1.0
+  agent-desk:0.1.1
 docker logs agent-desk
 ```
 
-Open the complete token URL printed in the logs, then use application settings to configure a key when you want the live engine. No source checkout or build tools are needed for this path. For an environment-based key, export it first and add `--env ANTHROPIC_API_KEY` to `docker run`; never put its value into an image or command example. Container recreation is needed to import changed host environment values. Use `docker stop agent-desk` to stop; `docker start agent-desk` restarts it with the same mounts and original environment. To change the image or environment, stop and remove that container and run it again with the same named volume and project bind. Removing a container does not delete this named volume. Stop the prebuilt container before starting Compose on the same port. Compose uses a separately prefixed volume by default; switching launch methods does not automatically migrate data.
+Open the complete token URL printed in the logs. Configure the live engine through a runtime environment variable or a mounted secret file as described below; Docker mode does not persist API keys through the UI. No source checkout or build tools are needed for this path. For an environment-based key, export it first and add `--env ANTHROPIC_API_KEY` to `docker run`; never put its value into an image or command example. Container recreation is needed to import changed host environment values. Use `docker stop agent-desk` to stop; `docker start agent-desk` restarts it with the same mounts and original environment. To change the image or environment, stop and remove that container and run it again with the same named volume and project bind. Removing a container does not delete this named volume. Stop the prebuilt container before starting Compose on the same port. Compose uses a separately prefixed volume by default; switching launch methods does not automatically migrate data.
 
 ## Build from source with Compose
 
@@ -43,9 +43,9 @@ Compose binds the published port to **host loopback only** (`127.0.0.1:4317:4317
 
 ## Enable the Claude engine
 
-Open application settings and enter your API key in the password field. Saving updates engine availability immediately; no restart is required. The saved key takes precedence over `ANTHROPIC_API_KEY` and is stored as **plaintext**, not encrypted, in `/data/app/api-key` with mode `0600` inside the protected application data directory. Protect the persistent volume and its backups. Clear the saved key to fall back to the environment value.
+The image sets `AGENT_DESK_CREDENTIAL_STORE=environment`. It never writes an API key to the app data volume. UI saving/removal is disabled because a headless container has no desktop Secret Service.
 
-Alternatively, export `ANTHROPIC_API_KEY` in the host shell using your normal secret-management workflow, then recreate the service:
+Export `ANTHROPIC_API_KEY` in the host shell using your normal secret-management workflow, then recreate the service:
 
 ```bash
 # ANTHROPIC_API_KEY must already be exported; do not put its value in this file.
@@ -54,9 +54,11 @@ docker compose up -d --force-recreate
 docker compose logs agent-desk
 ```
 
-Select **Claude** in the composer. Provider usage is billed to your API account. This Docker workflow passes credentials at runtime, never as build arguments or image layers. Do not commit a key or include it in bug reports. Anyone able to inspect Docker containers can inspect their environment; this is not a Docker-secrets integration. Subscription login reuse is not supported.
+For file-based secrets, mount a regular non-symlink file readable only by the container user (mode `0400` or `0600`) at `/run/secrets/anthropic_api_key` and set `ANTHROPIC_API_KEY_FILE=/run/secrets/anthropic_api_key`. A default world-readable Compose secret may not satisfy this policy; prepare its ownership and permissions for UID 1000 explicitly. Do not mount your desktop keyring or DBus socket into the container.
 
-For environment-based configuration, after setting, changing, or unsetting the key, use `docker compose up -d --force-recreate`; `docker compose restart` alone does **not** import a changed host environment. Reopen the new token URL. To return to demo-only mode, `unset ANTHROPIC_API_KEY`, clear any key previously saved through application settings, and recreate the service. Application-saved settings live in the persistent data volume; environment changes do not delete them.
+Select **Claude** in the composer. Provider usage is billed to your API account. Credentials are supplied at runtime, never as build arguments or image layers. Docker administrators and permitted processes may read runtime credentials; a secret mount is not end-to-end encryption. Subscription login reuse is not supported.
+
+For environment-based configuration, after setting, changing, or unsetting the key, use `docker compose up -d --force-recreate`; `docker compose restart` alone does **not** import a changed host environment. Reopen the new token URL. To return to demo-only mode, remove the runtime key/secret configuration and recreate the service. Legacy `api-key` files from 0.1.0 are detected but are no longer loaded. Remove a legacy file manually only after securing its key elsewhere; newer Docker versions do not migrate it into another plaintext file.
 
 ## Workspace and persistence
 
