@@ -1,4 +1,5 @@
 mod engine;
+mod settings;
 mod store;
 
 use axum::{
@@ -26,7 +27,7 @@ pub struct App {
     runs: Runs,
     token: Arc<String>,
     bridge_path: PathBuf,
-    engine_available: bool,
+    settings: settings::Settings,
 }
 #[derive(Debug)]
 struct Error(StatusCode, String);
@@ -62,13 +63,19 @@ async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    next.run(req).await
+    let method = req.method().clone();
+    let route = req.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let response = next.run(req).await;
+    tracing::info!(event="http_request",%method,path=%route,status=response.status().as_u16(),elapsed_ms=started.elapsed().as_millis() as u64,"API request completed");
+    response
 }
 
 fn router(app: App, ui: PathBuf) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/state", get(state))
+        .route("/settings", get(get_settings).put(save_settings))
         .route("/projects", post(project))
         .route("/tasks", post(task))
         .route("/tasks/{id}/status", post(task_status))
@@ -88,8 +95,34 @@ fn router(app: App, ui: PathBuf) -> Router {
         .with_state(app)
 }
 async fn health(State(a): State<App>) -> Json<Value> {
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"engine_available":a.engine_available}))
+    Json(
+        json!({"version":env!("CARGO_PKG_VERSION"),"engine_available":a.settings.key().is_some() && settings::Settings::bridge_installed(&a.bridge_path)}),
+    )
 }
+async fn get_settings(State(a): State<App>) -> Json<Value> {
+    Json(
+        json!({"api_key_configured":a.settings.key().is_some(),"bridge_installed":settings::Settings::bridge_installed(&a.bridge_path),"log_directory":a.settings.data.join("logs").to_string_lossy()}),
+    )
+}
+#[derive(Deserialize)]
+struct SettingsInput {
+    api_key: String,
+}
+async fn save_settings(
+    State(a): State<App>,
+    Json(input): Json<SettingsInput>,
+) -> Result<Json<Value>> {
+    let settings = a.settings.clone();
+    tokio::task::spawn_blocking(move || settings.save(input.api_key))
+        .await
+        .map_err(|e| e.to_string())??;
+    tracing::info!(
+        event = "settings_updated",
+        "Engine credentials updated; value omitted"
+    );
+    Ok(Json(json!({"ok":true})))
+}
+
 async fn state(State(a): State<App>) -> Result<Json<Value>> {
     Ok(Json(a.store.state().await?))
 }
@@ -271,10 +304,6 @@ async fn review(State(a): State<App>, Path(id): Path<String>) -> Result<Json<Val
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter("agent_desk=info")
-        .init();
     let data = std::env::var_os("AGENT_DESK_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -285,6 +314,31 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 })
                 .join("agent-desk")
         });
+    std::fs::create_dir_all(data.join("logs"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(data.join("logs"), std::fs::Permissions::from_mode(0o700))?;
+    }
+    let appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("agent-desk")
+        .filename_suffix("jsonl")
+        .max_log_files(7)
+        .build(data.join("logs"))?;
+    let (writer, _log_guard) = tracing_appender::non_blocking(appender);
+    tracing_subscriber::fmt()
+        .json()
+        .with_ansi(false)
+        .with_writer(writer)
+        .with_env_filter("agent_desk=info")
+        .init();
+    tracing::info!(
+        event = "startup",
+        version = env!("CARGO_PKG_VERSION"),
+        "Workspace service starting"
+    );
     tokio::fs::create_dir_all(&data).await?;
     #[cfg(unix)]
     {
@@ -296,33 +350,41 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("bridge/src/index.mjs"));
     let token = uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string();
-    let engine_available = std::env::var_os("ANTHROPIC_API_KEY").is_some()
-        && bridge_path
-            .parent()
-            .and_then(|p| p.parent())
-            .is_some_and(|p| {
-                p.join("node_modules/@anthropic-ai/claude-agent-sdk")
-                    .exists()
-            });
+    let settings = settings::Settings::load(data.clone())?;
     let app = App {
         store: Store::open(&data.join("workspace.sqlite3"))?,
         runs: Arc::new(Mutex::new(HashMap::new())),
         token: Arc::new(token.clone()),
         bridge_path,
-        engine_available,
+        settings,
     };
     let port = std::env::var("AGENT_DESK_PORT")
         .unwrap_or_else(|_| "4317".into())
         .parse::<u16>()?;
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let address = listener.local_addr()?;
-    println!("AGENT_DESK_URL=http://{address}/#token={token}");
+    let bind = std::env::var("AGENT_DESK_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    if !["127.0.0.1", "0.0.0.0"].contains(&bind.as_str()) {
+        return Err("AGENT_DESK_BIND must be 127.0.0.1 or explicit container-only 0.0.0.0".into());
+    }
+    let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
+    let port = listener.local_addr()?.port();
+    println!("AGENT_DESK_URL=http://127.0.0.1:{port}/#token={token}");
     let ui = std::env::var_os("AGENT_DESK_UI")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("ui/dist"));
     axum::serve(listener, router(app.clone(), ui))
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            #[cfg(unix)]
+            {
+                let mut terminate =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("SIGTERM handler");
+                tokio::select! {_=tokio::signal::ctrl_c()=>{},_=terminate.recv()=>{}}
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            tracing::info!(event = "shutdown", "Stopping active sessions");
             for run in app.runs.lock().await.values() {
                 let _ = run.sender.try_send(json!({"type":"interrupt"}));
             }
@@ -343,7 +405,7 @@ mod tests {
             runs: Arc::new(Mutex::new(HashMap::new())),
             token: Arc::new("secret".into()),
             bridge_path: PathBuf::new(),
-            engine_available: false,
+            settings: settings::Settings::load(std::env::temp_dir()).unwrap(),
         };
         let router = router(app, PathBuf::from("ui/dist"));
         let response = router

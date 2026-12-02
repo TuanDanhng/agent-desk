@@ -125,6 +125,9 @@ impl Store {
     }
 
     pub async fn event(&self, id: String, kind: &str, payload: Value) -> Result<(), String> {
+        if kind != "text" {
+            tracing::info!(event="session_event",session_id=%id,event_kind=kind,"Session activity recorded; payload omitted");
+        }
         let kind = kind.to_string();
         self.run(move |c| {
             c.execute(
@@ -146,6 +149,7 @@ impl Store {
     }
 
     pub async fn status(&self, id: String, status: &str) -> Result<(), String> {
+        tracing::info!(event="session_status",session_id=%id,status,"Session status changed");
         let status = status.to_string();
         self.run(move |c| {
             c.execute(

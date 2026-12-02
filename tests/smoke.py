@@ -61,6 +61,11 @@ class WorkspaceSmokeTest(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as denied:
                     urllib.request.urlopen(address + "/api/state")
                 self.assertEqual(denied.exception.code, 401)
+                self.assertIn("log_directory", api("/settings"))
+                api("/settings", "PUT", {"api_key": "synthetic-key-do-not-log"})
+                self.assertTrue(api("/settings")["api_key_configured"])
+                self.assertNotIn("synthetic-key", json.dumps(api("/settings")))
+                api("/settings", "PUT", {"api_key": ""})
                 p = api("/projects", "POST", {"path": project})
                 created = api("/tasks", "POST", {"project_id": p["id"], "title": "Kiểm tra tiếng Việt"})
                 sid = created["session"]["id"]
@@ -77,6 +82,10 @@ class WorkspaceSmokeTest(unittest.TestCase):
                 api(f"/sessions/{sid}/draft", "PUT", {"draft": "Giữ bản nháp"})
                 api(f"/sessions/{sid}/review")
                 shutdown()
+                log_text = "".join(p.read_text() for p in Path(data, "logs").glob("*.jsonl*"))
+                self.assertIn("http_request", log_text)
+                self.assertNotIn("synthetic-key-do-not-log", log_text)
+                self.assertNotIn("Xin chào", log_text)
                 start()
                 self.assertEqual(api("/state")["sessions"][0]["draft"], "Giữ bản nháp")
                 self.assertTrue(any(e["kind"] == "approval_resolved" for e in api(f"/sessions/{sid}/events")))

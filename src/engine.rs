@@ -63,7 +63,10 @@ pub async fn start(app: App, id: String, prompt: String, engine: String) -> Resu
     if runs.values().any(|r| r.project_id == project) {
         return Err("A session is already running in this project".into());
     }
-    if engine == "claude" && !app.engine_available {
+    if engine == "claude"
+        && (app.settings.key().is_none()
+            || !crate::settings::Settings::bridge_installed(&app.bridge_path))
+    {
         return Err(
             "Install the bridge dependencies and configure ANTHROPIC_API_KEY before using Claude"
                 .into(),
@@ -170,10 +173,16 @@ async fn bridge(
     resume: Option<String>,
     mut rx: mpsc::Receiver<Value>,
 ) -> Result<bool, String> {
-    let mut child = Command::new("node")
+    let key = app
+        .settings
+        .key()
+        .ok_or("Configure an API key in Settings")?;
+    let node = std::env::var_os("AGENT_DESK_NODE").unwrap_or_else(|| "node".into());
+    let mut child = Command::new(node)
         .arg(&app.bridge_path)
         .current_dir(path)
         .env_remove("CLAUDECODE")
+        .env("ANTHROPIC_API_KEY", key)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
