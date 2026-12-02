@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { api } from './lib/api';
-  import type { State, Event, Health, CliStatus, Engine, Models, Settings, Review, Task } from './lib/types';
-  import { messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, validModel, modelForEngine } from './lib/logic.mjs';
+  import type { State, Event, Health, CliStatus, Engine, Models, Settings, Review, Task, Provider } from './lib/types';
+  import { messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, validModel, modelForEngine, validProviderEndpoint } from './lib/logic.mjs';
   import Markdown from './Markdown.svelte';
 
   let state: State = { projects: [], tasks: [], sessions: [] };
@@ -19,6 +19,23 @@
   let agy: CliStatus | null = null;
   let agyLoading = false;
   let agyError = '';
+  let codex: CliStatus | null = null;
+  let codexLoading = false;
+  let codexError = '';
+  let providers: Provider[] = [];
+  let providersError = '';
+  let providerId = '';
+  let providerDrafts: Record<string, string> = {};
+  let profileId = '';
+  let profileName = '';
+  let profileEndpoint = '';
+  let profileModel = '';
+  let profileKey = '';
+  let profileConfirmed = false;
+  let providerSaving = false;
+  let providerNotice = '';
+  let removeDialog: HTMLDialogElement;
+  let removeProfile: Provider | null = null;
   let model = '';
   let customModel: HTMLInputElement;
   let modelLists: Partial<Record<Engine, Models>> = {};
@@ -30,9 +47,10 @@
     loadedSession = selected;
     const saved = state.sessions.find((s) => s.id === selected)!;
     engine = saved.engine_mode ?? 'cli';
+    providerId = providerDrafts[selected] ?? saved.provider_id ?? '';
     model = modelForEngine(saved, modelDrafts[selected] ?? {}, engine);
   }
-  $: if (engine !== 'demo' && !modelLists[engine] && !modelLoading[engine]) void loadModels(engine);
+  $: if (engine !== 'demo' && engine !== 'provider' && !modelLists[engine] && !modelLoading[engine]) void loadModels(engine);
   $: modelError = engine !== 'demo' && !validModel(model) ? 'Model ID must be at most 128 characters, without whitespace or control characters.' : '';
 
   async function loadModels(mode: Exclude<Engine, 'demo'>) {
@@ -83,7 +101,9 @@
   let alive = true;
   let refreshing: Promise<void> | undefined;
 
-  $: ready = engineReady(engine, cli, health, agy);
+  $: selectedProvider = providers.find((p) => p.id === providerId) ?? null;
+  $: ready = engineReady(engine, cli, health, agy, codex, selectedProvider);
+  $: profileValid = !!profileName.trim() && validProviderEndpoint(profileEndpoint) && !!profileModel && validModel(profileModel) && (!!profileId || !!profileKey.trim()) && profileConfirmed;
   $: session = state.sessions.find((s) => s.id === selected);
   $: task = state.tasks.find((t) => t.id === session?.task_id);
   $: project = state.projects.find((p) => p.id === task?.project_id);
@@ -123,7 +143,7 @@
   async function connect() {
     loading = true;
     try {
-      await Promise.all([refresh(), api.health().then((value) => { health = value; }), checkCli(), checkAgy()]);
+      await Promise.all([refresh(), api.health().then((value) => { health = value; }), checkCli(), checkAgy(), checkCodex(), loadProviders()]);
       error = '';
       if (firstConnection) {
         firstConnection = false;
@@ -145,10 +165,46 @@
     catch { agy = null; agyError = 'Could not detect AGY. Check the backend connection, then recheck.'; }
     finally { agyLoading = false; }
   }
+  async function checkCodex() {
+    codexLoading = true; codexError = '';
+    try { codex = await api.codexStatus(); }
+    catch { codex = null; codexError = 'Could not detect Codex. Check the backend connection and recheck.'; }
+    finally { codexLoading = false; }
+  }
+  async function loadProviders() {
+    providersError = '';
+    try { providers = (await api.providers()).providers; }
+    catch { providers = []; providersError = 'Could not load provider profiles. Check the backend connection and retry.'; }
+  }
+  function editProvider(profile: Provider | null) {
+    profileId = profile?.id ?? ''; profileName = profile?.name ?? '';
+    profileEndpoint = profile?.endpoint ?? ''; profileModel = profile?.model ?? '';
+    profileKey = ''; profileConfirmed = false; providerNotice = '';
+  }
+  function changeProvider(id: string) {
+    providerId = id; providerDrafts = { ...providerDrafts, [selected]: id };
+    changeModel('');
+  }
+  async function saveProvider() {
+    if (providerSaving || !canManageCredentials(settings) || !profileValid) return;
+    providerSaving = true; providersError = ''; providerNotice = '';
+    const profile = { ...(profileId ? { id: profileId } : {}), name: profileName.trim(), endpoint: profileEndpoint, model: profileModel, ...(profileKey.trim() ? { api_key: profileKey.trim() } : {}) };
+    profileKey = '';
+    try { await api.saveProvider(profile); editProvider(null); await loadProviders(); providerNotice = 'Profile saved in the system keyring. No provider connection was made.'; }
+    catch { providersError = 'Could not save the provider profile. Check the endpoint and desktop keyring; no plaintext fallback is used.'; }
+    finally { profileKey = ''; providerSaving = false; }
+  }
+  async function deleteProvider() {
+    if (!removeProfile || providerSaving || !canManageCredentials(settings)) return;
+    providerSaving = true; providersError = '';
+    try { await api.deleteProvider(removeProfile.id); if (profileId === removeProfile.id) editProvider(null); removeDialog.close(); await loadProviders(); }
+    catch { providersError = 'Could not remove the provider profile. Check the desktop keyring and retry.'; }
+    finally { providerSaving = false; }
+  }
   async function openSettings() {
-    apiKey = ''; settingsError = ''; settingsNotice = ''; settings = null;
+    apiKey = ''; editProvider(null); settingsError = ''; settingsNotice = ''; settings = null;
     settingsDialog.showModal();
-    await Promise.all([loadSettings(), checkCli(), checkAgy()]);
+    await Promise.all([loadSettings(), checkCli(), checkAgy(), checkCodex(), loadProviders()]);
   }
   async function loadSettings() {
     settingsLoading = true; settingsError = '';
@@ -256,11 +312,13 @@
     if (!id || !prompt || busy || active || composing || !ready || modelError) return;
     const requestEngine = engine;
     const requestModel = model;
+    const requestProvider = providerId;
+    if (requestEngine === 'provider' && (!selectedProvider || !window.confirm(`Send this conversation to ${selectedProvider.endpoint}? The provider will receive your conversation and tool context using its configured API key.`))) return;
     busy = true;
     try {
       clearTimeout(draftTimer);
       await flush(id);
-      await api.send(id, prompt, requestEngine, requestModel);
+      await api.send(id, prompt, requestEngine, requestModel, requestProvider);
       // Preserve edits made while the request was in flight.
       if ((drafts[id] ?? '').trim() === prompt) {
         drafts = { ...drafts, [id]: '' }; dirty.add(id); await flush(id);
@@ -361,7 +419,7 @@
       <div class="session-header"><div><div class="eyebrow">WORK SESSION</div><h1>{task.title}</h1><div class="session-meta"><span class="status-dot {session.status}"></span>{session.status.replace('_', ' ')}<span>·</span><span>{new Date(session.created_at).toLocaleString()}</span></div></div><div class="header-actions"><label class="sr-only" for="task-status">Task status</label><select id="task-status" value={task.status} disabled={busy} onchange={(e) => changeStatus(e.currentTarget.value as Task['status'])}><option value="todo">To do</option><option value="in_progress">In progress</option><option value="review">Review</option><option value="done">Done</option></select><button class:chosen={reviewOpen} onclick={() => { reviewOpen = !reviewOpen; if (reviewOpen) void loadReview(); }}>Review changes</button></div></div>
       <div class="session-body" class:with-review={reviewOpen}>
         <section class="conversation" aria-label="Session conversation">
-          <div class="mode-notice"><span class="mode-chip">{engine === 'demo' ? 'DEMO' : engine === 'cli' ? 'LOCAL CLI' : engine === 'agy' ? 'AGY / ACP' : 'API / SDK'}</span><span>{engine === 'demo' ? 'Simulation mode. No AI calls are made.' : engine === 'cli' ? 'Creates or resumes CLI sessions managed by this app, not an arbitrary running terminal session. CLI prompts requiring approval are currently denied; app approval cards apply to AGY / ACP and API / SDK modes.' : engine === 'agy' ? 'Uses the installed AGY CLI over ACP. Real tool permission requests appear as approval cards below. Login is managed by AGY in your terminal.' : 'Optional API / SDK engine. Tool approval cards below apply to this mode.'}</span></div>
+          <div class="mode-notice"><span class="mode-chip">{engine === 'demo' ? 'DEMO' : engine === 'cli' ? 'LOCAL CLI' : engine === 'agy' ? 'AGY / ACP' : engine === 'codex' ? 'CODEX CLI' : engine === 'provider' ? 'PROVIDER / RESPONSES' : 'API / SDK'}</span><span>{engine === 'demo' ? 'Simulation mode. No AI calls are made.' : engine === 'cli' ? 'Creates or resumes CLI sessions managed by this app, not an arbitrary running terminal session. CLI prompts requiring approval are currently denied; app approval cards apply to AGY / ACP and API / SDK modes.' : engine === 'agy' ? 'Uses the installed AGY CLI over ACP. Real tool permission requests appear as approval cards below. Login is managed by AGY in your terminal.' : engine === 'codex' ? 'Uses your installed Codex CLI and its own terminal login. Agent Desk never reads its login tokens.' : engine === 'provider' ? 'Uses the installed Codex CLI with the selected Responses-compatible provider. No provider connection is made until you explicitly send.' : 'Optional API / SDK engine. Tool approval cards below apply to this mode.'}</span></div>
           {#if eventError}<div class="error-banner" role="alert">{eventError} Retrying…</div>{/if}
           <div class="timeline" bind:this={scroller} onscroll={() => { nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 100; if (nearBottom) newOutput = false; }}>
             {#if !timeline.length}<div class="conversation-empty"><div class="empty-symbol">↗</div><h2>A clear space to build.</h2><p>Describe the next step. Review tool requests<br />and changes before moving forward.</p></div>{/if}
@@ -383,24 +441,29 @@
           {#if newOutput}<button class="new-output" onclick={scrollBottom}>New output ↓</button>{/if}
           <form class="composer" onsubmit={(e) => { e.preventDefault(); void send(); }}>
             <label class="sr-only" for="prompt">Message for this session</label><textarea id="prompt" placeholder="Describe what you want to work on…" value={drafts[selected] ?? ''} oninput={(e) => editDraft(e.currentTarget.value)} oncompositionstart={() => composing = true} oncompositionend={() => composing = false} onkeydown={(e) => { if (isSendShortcut(e) && !composing) { e.preventDefault(); void send(); } }} rows="3"></textarea>
-            <div class="composer-toolbar"><div class="engine-select"><label for="engine">Engine</label><select id="engine" value={engine} onchange={(e) => changeEngine(e.currentTarget.value as Engine)} disabled={active || busy}><option value="cli">Local Claude Code CLI{needsCliSetup(cli) ? ' · setup required' : ''}</option><option value="claude">API / SDK · optional{!health?.engine_available ? ' · setup required' : ''}</option><option value="agy">AGY / ACP{!agy?.installed ? ' · setup required' : ''}</option><option value="demo">Demo · simulation, no AI</option></select></div><div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready || !!modelError}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div></div>
+            <div class="composer-toolbar"><div class="engine-select"><label for="engine">Engine</label><select id="engine" value={engine} onchange={(e) => changeEngine(e.currentTarget.value as Engine)} disabled={active || busy}><option value="cli">Local Claude Code CLI{needsCliSetup(cli) ? ' · setup required' : ''}</option><option value="claude">API / SDK · optional{!health?.engine_available ? ' · setup required' : ''}</option><option value="agy">AGY / ACP{!agy?.installed ? ' · setup required' : ''}</option><option value="codex">Local Codex CLI{needsCliSetup(codex) ? ' · setup required' : ''}</option><option value="provider">Custom provider · Responses{!codex?.installed ? ' · Codex required' : ''}</option><option value="demo">Demo · simulation, no AI</option></select></div><div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready || !!modelError}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div></div>
+            {#if engine === 'provider'}
+              <div class="model-controls"><label for="provider">Provider</label><select id="provider" value={providerId} disabled={active || busy} onchange={(e) => changeProvider(e.currentTarget.value)}><option value="">Select a profile</option>{#each providers as profile}<option value={profile.id}>{profile.name} · {profile.endpoint}{!profile.key_configured ? ' · key missing' : ''}</option>{/each}</select></div>
+              {#if selectedProvider}<p class="storage-warning">Destination: <strong>{selectedProvider.endpoint}</strong><br />Only OpenAI Responses-compatible endpoints are supported, not Chat Completions. Sending shares this conversation and tool context with that URL. You will be asked to confirm before sending.</p>{/if}
+              {#if providersError}<small class="event-error" role="alert">{providersError}</small>{/if}
+            {/if}
             {#if engine !== 'demo'}
               <div class="model-controls">
                 <label for="model">Model</label>
                 <select id="model" value={modelLists[engine]?.models.some((m) => m.id === model) || model === '' ? model : '__custom__'} disabled={active || busy} onchange={(e) => { if (e.currentTarget.value !== '__custom__') changeModel(e.currentTarget.value); else { customModel?.focus(); } }}>
-                  <option value="">Default · engine chooses</option>
+                  <option value="">{engine === 'provider' ? 'Profile default · ' + (selectedProvider?.model ?? 'select a profile') : 'Default · engine chooses'}</option>
                   {#each modelLists[engine]?.models.filter((m) => m.id !== '') ?? [] as option}<option value={option.id}>{option.name}</option>{/each}
                   <option value="__custom__">Custom model ID</option>
                 </select>
                 <input bind:this={customModel} aria-label="Custom model ID" placeholder="Custom model ID (or leave blank for default)" value={model} oninput={(e) => changeModel(e.currentTarget.value)} disabled={active || busy} maxlength="128" spellcheck={false} autocapitalize="none" />
-                <button type="button" disabled={modelLoading[engine]} onclick={() => { if (engine !== 'demo') void loadModels(engine); }}>{modelLoading[engine] ? 'Loading…' : 'Refresh models'}</button>
+                {#if engine !== 'codex' && engine !== 'provider'}<button type="button" disabled={modelLoading[engine]} onclick={() => { if (engine !== 'demo') void loadModels(engine); }}>{modelLoading[engine] ? 'Loading…' : 'Refresh models'}</button>{/if}
               </div>
-              <small class="engine-hint">{engine === 'agy' ? 'Model options come from live AGY discovery only; no static AGY model IDs are assumed.' : 'Backend-provided CLI / SDK aliases, not a claim of account access. Custom model IDs are supported.'}</small>
+              <small class="engine-hint">{engine === 'provider' ? 'Blank uses the profile model. A custom ID overrides it for this session only. No connection or model discovery is performed.' : engine === 'codex' ? 'Default uses your installed Codex CLI configuration; optional custom model IDs are passed unchanged. No account model discovery is performed.' : engine === 'agy' ? 'Model options come from live AGY discovery only; no static AGY model IDs are assumed.' : 'Backend-provided CLI / SDK aliases, not a claim of account access. Custom model IDs are supported.'}</small>
               {#if modelLists[engine]?.error}<small class="engine-hint" role="status">Model discovery unavailable. Refresh models or enter a custom model ID; the engine will verify access.</small>{/if}
               {#if modelError}<small class="event-error" role="alert">{modelError}</small>{/if}
             {/if}
             {#if engine === 'agy' && agy?.installed}<small class="engine-hint">AGY is installed; authentication is unknown. Sending is enabled. If login is needed, run <code>agy</code> in your own terminal and complete its official login flow, then recheck Settings.</small>{/if}
-            {#if !ready}<small class="engine-hint">{engine === 'cli' ? 'Local CLI needs installation or terminal login.' : engine === 'agy' ? 'AGY needs installation on the backend machine.' : 'Optional API / SDK mode needs configuration.'} <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Open settings</button> Or select Demo for a simulation.</small>{:else if engine === 'cli' && cli?.authenticated === null}<small class="engine-hint">CLI authentication could not be verified. Sending is enabled; the CLI will decide whether login is required. Recheck in Settings.</small>{/if}
+            {#if !ready}<small class="engine-hint">{engine === 'cli' ? 'Local CLI needs installation or terminal login.' : engine === 'agy' ? 'AGY needs installation on the backend machine.' : engine === 'codex' ? 'Codex needs installation or terminal login: codex login.' : engine === 'provider' ? 'Select a configured provider profile and install Codex on the backend machine.' : 'Optional API / SDK mode needs configuration.'} <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Open settings</button> Or select Demo for a simulation.</small>{:else if engine === 'cli' && cli?.authenticated === null}<small class="engine-hint">CLI authentication could not be verified. Sending is enabled; the CLI will decide whether login is required. Recheck in Settings.</small>{/if}
           </form>
         </section>
         {#if reviewOpen}<aside class="review-panel" aria-label="Git review"><div class="review-heading"><h2>Working tree</h2><button class="quiet" disabled={reviewLoading} onclick={loadReview}>Refresh</button><button class="quiet" aria-label="Close review" onclick={() => reviewOpen = false}>×</button></div><p class="review-warning">Raw repository diff. The baseline may include existing changes; this view does not attribute changes to this session.</p>{#if reviewLoading}<p class="muted">Reading git changes…</p>{:else if reviewError}<p class="event-error" role="alert">{reviewError}</p>{:else if review}<dl><dt>Baseline</dt><dd>{review.baseline}</dd><dt>Current</dt><dd>{review.current}</dd></dl><h3>Raw diff</h3><pre class="diff">{review.diff || 'No tracked changes reported.'}</pre><h3>Untracked files</h3>{#if review.untracked.length}<ul>{#each review.untracked as file}<li><code>{file}</code></li>{/each}</ul>{:else}<p class="muted">No untracked files reported.</p>{/if}{/if}</aside>{/if}
@@ -411,9 +474,9 @@
   <aside class="attention" aria-label="Needs attention"><div class="section-heading"><span>Needs attention</span><span class="count">{attention.length + reviewTasks.length}</span></div><p class="muted attention-intro">The things that need a human.</p>{#each attention as s}{@const t = state.tasks.find((t) => t.id === s.task_id)}<button class="attention-card" onclick={() => choose(s.id)}><span class="attention-tag" class:failed={s.status === 'failed'}>{s.status === 'waiting_approval' ? 'Approval needed' : 'Session failed'}</span><strong>{t?.title ?? 'Session'}</strong><small>{s.status === 'failed' ? 'Open session to inspect the error' : 'Review the requested tool'}</small><span class="card-arrow">↗</span></button>{/each}{#each reviewTasks as t}<button class="attention-card" disabled={!taskSession(t.id)} onclick={() => { const id = taskSession(t.id); if (id) { choose(id); reviewOpen = true; void loadReview(); } }}><span class="attention-tag review-tag">Ready for review</span><strong>{t.title}</strong><small>Inspect the working tree</small><span class="card-arrow">↗</span></button>{/each}{#if !attention.length && !reviewTasks.length}<div class="all-clear"><span>✓</span><strong>All clear</strong><p>Approvals, failed sessions, and<br />tasks in review will appear here.</p></div>{/if}<div class="attention-footer">You stay in control.<br /><span>Review, approve, then move forward.</span></div></aside>
 </div>
 
-<dialog class="settings-dialog" bind:this={settingsDialog} aria-labelledby="settings-title" aria-describedby="settings-description" oncancel={(e) => { if (settingsSaving) e.preventDefault(); }} onclose={() => { apiKey = ''; }}>
+<dialog class="settings-dialog" bind:this={settingsDialog} aria-labelledby="settings-title" aria-describedby="settings-description" oncancel={(e) => { if (settingsSaving || providerSaving) e.preventDefault(); }} onclose={() => { apiKey = ''; profileKey = ''; }}>
   <form onsubmit={(e) => { e.preventDefault(); void saveSettings(); }}>
-    <div class="dialog-heading"><h2 id="settings-title">Workspace settings</h2><button type="button" class="quiet" disabled={settingsSaving} aria-label="Close settings" onclick={() => settingsDialog.close()}>×</button></div>
+    <div class="dialog-heading"><h2 id="settings-title">Workspace settings</h2><button type="button" class="quiet" disabled={settingsSaving || providerSaving} aria-label="Close settings" onclick={() => settingsDialog.close()}>×</button></div>
     <p id="settings-description" class="muted">Start with your local Claude Code CLI. API / SDK mode is optional and configured separately below.</p>
     <section class="cli-settings" aria-labelledby="cli-title">
       <h3 id="cli-title">Local CLI · default</h3>
@@ -441,6 +504,15 @@
       <button type="button" disabled={agyLoading} onclick={() => { void checkAgy(); }}>{agyLoading ? 'Detecting…' : 'Detect / recheck AGY'}</button>
       <ol class="cli-instructions"><li>Install AGY on the backend machine if it is not already installed.</li><li>Run <code>agy</code> in your own terminal and complete its official login flow. Then recheck above.</li></ol>
       <p class="storage-warning">AGY uses ACP for real tool permission requests. Review its Allow / Deny cards in the session; this is separate from Claude CLI print mode, where approval-requiring actions are denied.</p>
+    </section>
+    <section class="cli-settings" aria-labelledby="codex-title">
+      <h3 id="codex-title">Local Codex CLI</h3>
+      <p>Uses your installed Codex CLI untouched. Install it on the backend machine, then run <code>codex login</code> in your own terminal. Codex manages its own login; Agent Desk never reads or copies login tokens.</p>
+      <div class="settings-status" role="status"><span class="status-dot" class:running={engineReady('codex', null, null, null, codex)}></span><strong>{codexLoading ? 'Checking Codex…' : !codex ? 'Codex status unavailable' : !codex.installed ? 'Codex not found' : codex.authenticated === false ? 'Terminal login required' : codex.authenticated === true ? 'Codex ready' : 'Installed · authentication unknown'}</strong></div>
+      {#if codex?.installed}<div class="settings-logs"><span>Executable</span><code>{codex.path ?? 'Path unavailable'}</code><span>Version</span><code>{codex.version ?? 'Unknown'}</code></div>{/if}
+      {#if codex?.installed && codex.authenticated === null}<p class="storage-warning">Sending is allowed when authentication is unknown. Codex decides whether login is needed; run <code>codex login</code> if requested.</p>{/if}
+      {#if codexError}<p class="event-error" role="alert">{codexError}</p>{/if}
+      <button type="button" disabled={codexLoading} onclick={() => { void checkCodex(); }}>Detect / recheck Codex</button>
     </section>
     <section class="api-settings" aria-labelledby="api-title">
     <h3 id="api-title">API / SDK · optional</h3>
@@ -470,6 +542,31 @@
     </section>
     <div class="dialog-actions settings-actions">{#if settings?.credential_store !== 'environment'}<button type="button" disabled={settingsSaving || settingsLoading || !canManageCredentials(settings)} onclick={() => { void saveSettings(true); }}>Remove keyring key</button>{/if}<button type="button" disabled={settingsSaving} onclick={() => settingsDialog.close()}>Done</button>{#if settings?.credential_store !== 'environment'}<button class="primary" type="submit" disabled={settingsSaving || settingsLoading || !canManageCredentials(settings) || !apiKey.trim()}>{settingsSaving ? 'Updating…' : 'Save key'}</button>{/if}</div>
   </form>
+  <section class="api-settings" aria-labelledby="providers-title">
+    <h3 id="providers-title">Custom providers · OpenAI Responses only</h3>
+    <p>Profiles require the installed Codex CLI, but not its local login. Chat Completions endpoints are not supported. Keys and profiles are persisted only in the desktop system keyring, never browser storage. Saving a profile does not connect, fetch models, or send its key to the provider.</p>
+    {#if !canManageCredentials(settings)}<p class="storage-warning" role="status">{settings?.credential_store === 'environment' ? 'Desktop-only profile persistence: provider changes are unavailable in environment / Docker mode.' : 'System keyring unavailable or settings not loaded. Provider changes are disabled; unlock or enable Secret Service and reopen settings. There is no plaintext fallback.'}</p>{/if}
+    {#each providers as profile}<div class="storage-warning"><strong>{profile.name}</strong><span>{profile.endpoint}</span><br />Model: <code>{profile.model}</code> · {profile.key_configured ? 'Key configured' : 'Key missing'}<div class="button-row"><button type="button" disabled={providerSaving} onclick={() => editProvider(profile)}>Edit</button><button type="button" disabled={providerSaving || !canManageCredentials(settings)} onclick={() => { removeProfile = profile; removeDialog.showModal(); }}>Remove</button></div></div>{/each}
+    <button type="button" disabled={providerSaving} onclick={() => { void loadProviders(); }}>Refresh profiles</button>
+    <form onsubmit={(e) => { e.preventDefault(); void saveProvider(); }}>
+      <h4>{profileId ? 'Edit provider' : 'New provider'}</h4>
+      <fieldset disabled={providerSaving || !canManageCredentials(settings)}>
+        <label for="provider-name">Name</label><input id="provider-name" bind:value={profileName} required autocomplete="off" />
+        <label for="provider-endpoint">Responses-compatible endpoint URL</label><input id="provider-endpoint" type="url" bind:value={profileEndpoint} oninput={() => profileConfirmed = false} required spellcheck={false} autocomplete="off" placeholder="https://provider.example/v1" />
+        <p class="muted settings-help">HTTPS for remote servers, or HTTP only on loopback. No query string, fragment, or embedded credentials. The backend validates the URL.</p>
+        {#if profileEndpoint && !validProviderEndpoint(profileEndpoint)}<p class="event-error">Enter a valid HTTPS or loopback HTTP endpoint without credentials, query, or fragment.</p>{/if}
+        <label for="provider-model">Default model ID</label><input id="provider-model" bind:value={profileModel} required maxlength="128" spellcheck={false} autocomplete="off" />
+        <label for="provider-key">API key{profileId ? ' · leave blank to preserve the saved key' : ' · required for a new profile'}</label><input id="provider-key" type="password" bind:value={profileKey} required={!profileId} autocomplete="off" autocapitalize="none" spellcheck={false} />
+        <p class="storage-warning">Conversation destination: <strong>{profileEndpoint || '(enter an endpoint)'}</strong>. When you explicitly send, your conversation, tool context, and configured key will be sent to this provider. Nothing is sent to it while editing or saving.</p>
+        <label><input type="checkbox" bind:checked={profileConfirmed} /> I confirm this destination and understand conversation data will be sent to this URL when I send.</label>
+      </fieldset>
+      <div class="dialog-actions">{#if profileId}<button type="button" disabled={providerSaving} onclick={() => editProvider(null)}>Cancel edit / new profile</button>{/if}<button class="primary" disabled={providerSaving || !canManageCredentials(settings) || !profileValid}>{providerSaving ? 'Updating…' : 'Save provider'}</button></div>
+    </form>
+    {#if providersError}<p class="event-error" role="alert">{providersError}</p>{/if}
+    {#if providerNotice}<p class="settings-success" role="status">{providerNotice}</p>{/if}
+  </section>
 </dialog>
+
+<dialog bind:this={removeDialog} aria-labelledby="remove-provider-title" oncancel={(e) => { if (providerSaving) e.preventDefault(); }}><h2 id="remove-provider-title">Remove provider?</h2><p>Remove {removeProfile?.name} and its saved key from the system keyring?</p><p>{removeProfile?.endpoint}</p><div class="dialog-actions"><button disabled={providerSaving} onclick={() => removeDialog.close()}>Cancel</button><button class="primary" disabled={providerSaving} onclick={() => { void deleteProvider(); }}>Remove provider</button></div></dialog>
 
 <dialog bind:this={dialog} oncancel={(e) => { if (formBusy) e.preventDefault(); }}><form onsubmit={submitForm}><div class="dialog-heading"><h2>{formKind === 'project' ? 'Add a project' : 'Create a task'}</h2><button type="button" class="quiet" disabled={formBusy} aria-label="Close dialog" onclick={() => dialog.close()}>×</button></div>{#if formKind === 'project'}<p class="muted">Use an absolute path on the backend machine.</p><label for="project-path">Project path</label><input id="project-path" bind:value={projectPath} required placeholder="/path/to/your/project" disabled={formBusy} />{:else}<label for="task-project">Project</label><select id="task-project" bind:value={projectId} required disabled={formBusy}>{#each state.projects as p}<option value={p.id}>{p.name}</option>{/each}</select><label for="task-title">Task title</label><input id="task-title" bind:value={taskTitle} required maxlength="300" placeholder="What would you like to build?" disabled={formBusy} />{/if}{#if formError}<p class="event-error" role="alert">{formError}</p>{/if}<div class="dialog-actions"><button type="button" disabled={formBusy} onclick={() => dialog.close()}>Cancel</button><button class="primary" disabled={formBusy || (formKind === 'project' ? !projectPath.trim() : !taskTitle.trim() || !projectId)}>{formBusy ? 'Creating…' : formKind === 'project' ? 'Add project' : 'Create task'}</button></div></form></dialog>

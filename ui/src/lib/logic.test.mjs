@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { markdownBlocks, messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, sendPayload, validModel, modelForEngine } from './logic.mjs';
+import { markdownBlocks, messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, sendPayload, validModel, modelForEngine, validProviderEndpoint } from './logic.mjs';
 
 test('local CLI readiness is independent of optional API credentials', () => {
   assert.equal(engineReady('cli', null, { engine_available: true }), false);
@@ -27,8 +27,43 @@ test('AGY readiness only requires installed CLI; terminal auth remains unknown',
   assert.equal(engineReady('agy', null, null, { installed: true, authenticated: null }), true);
 });
 
+test('Codex readiness allows unknown auth; providers require installed Codex and configured profile only', () => {
+  for (const installed of [false, true]) for (const authenticated of [false, true, null]) {
+    const codex = { installed, authenticated };
+    assert.equal(engineReady('codex', null, null, null, codex), installed && authenticated !== false);
+    assert.equal(engineReady('provider', null, null, null, codex, { key_configured: true }), installed);
+    assert.equal(engineReady('provider', null, null, null, codex, { key_configured: false }), false);
+    assert.equal(engineReady('provider', null, null, null, codex), false);
+  }
+});
+
+test('provider payload uses profile default unless overridden, never leaks provider IDs to other engines', () => {
+  assert.deepEqual(sendPayload('hello', 'provider', '', 'p1'), { prompt: 'hello', engine: 'provider', provider_id: 'p1' });
+  assert.deepEqual(sendPayload('hello', 'provider', 'custom/id', 'p1'), { prompt: 'hello', engine: 'provider', model: 'custom/id', provider_id: 'p1' });
+  assert.throws(() => sendPayload('hello', 'provider'));
+  assert.throws(() => sendPayload('hello', 'provider', 'bad model', 'p1'));
+  assert.deepEqual(sendPayload('hello', 'codex', '', 'p1'), { prompt: 'hello', engine: 'codex' });
+  assert.equal(modelForEngine({ engine_mode: 'provider', model: 'override', provider_id: 'p1' }, {}, 'provider'), 'override');
+});
+
+test('endpoint UI guidance disallows unsafe schemes, remote HTTP, and URL credentials or suffixes', () => {
+  for (const endpoint of ['https://provider.example/v1', 'http://localhost:1234/v1', 'http://127.0.0.2/v1', 'http://[::1]:8080/v1']) assert.equal(validProviderEndpoint(endpoint), true, endpoint);
+  for (const endpoint of ['not a url', 'http://provider.example/v1', 'ftp://localhost/v1', 'https://user:pass@example.com', 'https://example.com?key=x', 'https://example.com#x', 'https://example.com?', 'https://example.com#']) assert.equal(validProviderEndpoint(endpoint), false, endpoint);
+});
+
+test('provider settings disclose destination, preserve blank edit keys, and do not use browser storage', () => {
+  const app = readFileSync(new URL('../App.svelte', import.meta.url), 'utf8');
+  assert.match(app, /type="password" bind:value={profileKey} required={!profileId}/);
+  assert.match(app, /profileKey\.trim\(\) \? { api_key:/);
+  assert.match(app, /bind:checked={profileConfirmed}/);
+  assert.match(app, /Conversation destination:/);
+  assert.match(app, /removeDialog\.showModal\(\)/);
+  assert.match(app, /window\.confirm\(`Send this conversation to/);
+  assert.doesNotMatch(app, /(?:localStorage|sessionStorage)/);
+});
+
 test('model payload preserves custom opaque IDs and omits engine default', () => {
-  for (const engine of ['cli', 'claude', 'agy']) {
+  for (const engine of ['cli', 'claude', 'agy', 'codex']) {
     assert.deepEqual(sendPayload('hello', engine, ''), { prompt: 'hello', engine });
     assert.deepEqual(sendPayload('hello', engine, 'custom/id:v2'), { prompt: 'hello', engine, model: 'custom/id:v2' });
     for (const invalid of [' leading', 'trailing ', 'has space', 'a\nb', 'a\u0000b', 'a\u007fb', 'x'.repeat(129)]) {
@@ -107,7 +142,7 @@ test('settings API sends explicit migration only and never exposes credential er
       assert.equal(call.method, 'POST');
       assert.deepEqual(JSON.parse(call.body), { prompt: 'hello', engine });
     }
-    for (const engine of ['cli', 'claude', 'agy']) {
+    for (const engine of ['cli', 'claude', 'agy', 'codex']) {
       await api.models(engine);
       assert.equal(calls.at(-1).url, 'http://localhost/api/models?engine=' + engine);
       await api.send('s', 'hello', engine, 'custom/provider:model-v1');
@@ -115,7 +150,27 @@ test('settings API sends explicit migration only and never exposes credential er
     }
     await api.agyStatus();
     assert.equal(calls.at(-1).url, 'http://localhost/api/agy/status');
+    await api.codexStatus();
+    assert.equal(calls.at(-1).url, 'http://localhost/api/codex/status');
+    await api.providers();
+    assert.equal(calls.at(-1).url, 'http://localhost/api/providers');
+    assert.equal(calls.at(-1).method, 'GET');
+    const profile = { name: 'Test', endpoint: 'https://provider.example/v1', model: 'opaque-model', api_key: 'test-secret' };
+    await api.saveProvider(profile);
+    assert.equal(calls.at(-1).method, 'POST');
+    assert.deepEqual(JSON.parse(calls.at(-1).body), profile);
+    const edit = { id: 'p1', name: 'Test', endpoint: profile.endpoint, model: profile.model };
+    await api.saveProvider(edit);
+    assert.deepEqual(JSON.parse(calls.at(-1).body), edit);
+    await api.deleteProvider('p/1');
+    assert.equal(calls.at(-1).url, 'http://localhost/api/providers/p%2F1');
+    assert.equal(calls.at(-1).method, 'DELETE');
+    await api.send('s', 'hello', 'provider', '', 'p1');
+    assert.deepEqual(JSON.parse(calls.at(-1).body), { prompt: 'hello', engine: 'provider', provider_id: 'p1' });
     fail = true;
+    for (const operation of [() => api.providers(), () => api.saveProvider(profile), () => api.deleteProvider('p1')]) {
+      await assert.rejects(operation(), (error) => !error.message.includes('secret-must-not-be-shown'));
+    }
     await assert.rejects(() => api.models('agy'), (error) => !error.message.includes('secret-must-not-be-shown'));
     for (const operation of [() => api.settings(), () => api.saveSettings('test-key'), () => api.migrateSettings()]) {
       await assert.rejects(operation(), (error) => !error.message.includes('secret-must-not-be-shown'));

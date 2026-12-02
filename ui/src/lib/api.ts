@@ -1,4 +1,4 @@
-import type { State, Health, CliStatus, Engine, Models, Settings, Event, Review, Project, Task, Session } from './types';
+import type { State, Health, CliStatus, Engine, Models, Settings, Event, Review, Project, Task, Session, Provider, ProviderInput, Providers } from './types';
 import { sendPayload } from './logic.mjs';
 
 declare global { interface Window { __AGENT_DESK_API__?: string } }
@@ -45,6 +45,10 @@ export const api = {
   health: () => request<Health>('/health'),
   cliStatus: () => request<CliStatus>('/cli/status'),
   agyStatus: () => request<CliStatus>('/agy/status'),
+  codexStatus: () => request<CliStatus>('/codex/status'),
+  providers: () => request<Providers>('/providers'),
+  saveProvider: (profile: ProviderInput) => request<Provider>('/providers', 'POST', profile),
+  deleteProvider: (id: string) => request<{ ok: true }>('/providers/' + encodeURIComponent(id), 'DELETE'),
   models: (engine: Exclude<Engine, 'demo'>) => request<Models>('/models?engine=' + engine),
   settings: () => request<Settings>('/settings'),
   saveSettings: (api_key: string) => request<void>('/settings', 'PUT', { api_key }),
@@ -52,7 +56,7 @@ export const api = {
   project: (path: string) => request<Project>('/projects', 'POST', { path }),
   task: (project_id: string, title: string) => request<{ task: Task; session: Session }>('/tasks', 'POST', { project_id, title }),
   events: (id: string, after: number) => request<Event[]>(sessionPath(id) + '/events?after=' + after),
-  send: (id: string, prompt: string, engine: Engine, model = '') => request(sessionPath(id) + '/send', 'POST', sendPayload(prompt, engine, model)),
+  send: (id: string, prompt: string, engine: Engine, model = '', providerId = '') => request(sessionPath(id) + '/send', 'POST', sendPayload(prompt, engine, model, providerId)),
   stop: (id: string) => request(sessionPath(id) + '/stop', 'POST'),
   approval: (id: string, request_id: string, allow: boolean) => request(sessionPath(id) + '/approval', 'POST', { request_id, allow }),
   draft: (id: string, draft: string) => request(sessionPath(id) + '/draft', 'PUT', { draft }),
