@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { api } from './lib/api';
-  import type { State, Event, Health, CliStatus, Engine, Models, Settings, Review, Task, Provider, ProviderRuntime, QuotaWindow } from './lib/types';
+  import type { State, Event, Health, CliStatus, Engine, Models, Settings, Review, Task, Provider, ProviderRuntime, QuotaWindow, ContextUsage } from './lib/types';
   import { appendMessages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, validModel, modelForEngine, validProviderEndpoint } from './lib/logic.mjs';
   import Markdown from './Markdown.svelte';
   import Quota from './Quota.svelte';
@@ -55,6 +55,7 @@
   let config: HTMLDetailsElement;
   const engineLabels: Record<Engine, string> = { cli: 'Claude CLI', claude: 'Claude SDK', agy: 'Antigravity', codex: 'Codex', provider: 'Custom provider', demo: 'Demo' };
   $: providerLabel = engine === 'provider' ? selectedProvider?.name ?? 'Custom provider' : engineLabels[engine];
+  let contextReports: Record<string, ContextUsage> = {};
   let quotaReports: Record<string, QuotaWindow[]> = {};
   let reportedModels: Record<string, string> = {};
   $: matchesLastRun = session?.engine_mode === engine && (session.model ?? '') === model && (session.effort ?? '') === effort && (engine !== 'provider' || session.provider_id === providerId);
@@ -117,7 +118,12 @@
   let dirty = new Set<string>();
   let draftTimer: ReturnType<typeof setTimeout>;
   let dialog: HTMLDialogElement;
-  let formKind: 'project' | 'task' = 'project';
+  type ItemKind = 'project' | 'task' | 'session';
+  let formKind: ItemKind = 'project';
+  let editingId = '';
+  let deleting = false;
+  let workspaceName = '';
+  $: formTitle = deleting ? `Delete ${formKind}` : editingId ? `Edit ${formKind}` : formKind === 'project' ? 'Add a project' : 'Create a task';
   let projectPath = '';
   let taskTitle = '';
   let projectId = '';
@@ -172,7 +178,10 @@
       state = next;
       const missing = next.sessions.filter((s) => !(s.id in drafts));
       if (missing.length) drafts = { ...drafts, ...Object.fromEntries(missing.map((s) => [s.id, s.draft ?? ''])) };
-      if (!selected && next.sessions.length) selected = next.sessions[0].id;
+      if (!next.sessions.some((item) => item.id === selected)) {
+        const nextId = next.sessions[0]?.id ?? '';
+        if (nextId !== selected) choose(nextId);
+      }
     })().finally(() => { refreshing = undefined; });
     return refreshing;
   }
@@ -301,7 +310,7 @@
     newOutput = false;
     review = null;
     reviewGeneration++;
-    if (reviewOpen) void loadReview();
+    if (reviewOpen && id) void loadReview();
     void tick().then(scrollBottom);
   }
   function scrollBottom() { if (scroller) scroller.scrollTop = scroller.scrollHeight; newOutput = false; nearBottom = true; }
@@ -319,9 +328,11 @@
           if (event.kind === 'approval_resolved') decisions[id + ':' + event.payload.request_id] = Boolean(event.payload.allow);
           if (event.kind === 'user') {
             delete reportedModels[id];
-            delete quotaReports[id];
+            if (event.payload.text === '/usage') delete quotaReports[id];
+            if (event.payload.text === '/context') delete contextReports[id];
           }
           if (event.kind === 'quota') quotaReports[id] = event.payload.windows;
+          if (event.kind === 'context_usage') contextReports[id] = event.payload as unknown as ContextUsage;
           if (event.kind === 'system' && typeof event.payload.model === 'string') reportedModels[id] = event.payload.model;
         }
         cursors.set(id, appendMessages(current, batch, after));
@@ -359,9 +370,10 @@
     return () => { alive = false; clearTimeout(timer); cancelAnimationFrame(scrollFrame); leave(); document.removeEventListener('visibilitychange', resume); window.removeEventListener('pagehide', leave); };
   });
 
-  async function send() {
+  async function send(command?: '/usage' | '/context') {
     const id = selected;
-    const prompt = (drafts[id] ?? '').trim();
+    if (command && (engine !== 'cli' || !matchesLastRun || !session?.engine_session_id)) return;
+    const prompt = command ?? (drafts[id] ?? '').trim();
     if (!id || !prompt || busy || active || composing || !ready || modelError) return;
     const requestEngine = engine;
     const requestModel = model;
@@ -376,7 +388,7 @@
       await flush(id);
       await api.send(id, prompt, requestEngine, requestModel, requestProvider, requestEffort);
       // Preserve edits made while the request was in flight.
-      if ((drafts[id] ?? '').trim() === prompt) {
+      if (!command && (drafts[id] ?? '').trim() === prompt) {
         drafts = { ...drafts, [id]: '' }; dirty.add(id); await flush(id);
       }
       await refresh();
@@ -401,23 +413,55 @@
     catch (e) { error = message(e); }
     finally { pendingApprovals = new Set([...pendingApprovals].filter((v) => v !== key)); }
   }
-  function openForm(kind: 'project' | 'task') {
-    formKind = kind; formError = '';
+  function openForm(kind: ItemKind, id = '', name = '', path = '', remove = false) {
+    formKind = kind;
+    editingId = id;
+    deleting = remove;
+    workspaceName = name;
+    projectPath = path;
+    taskTitle = '';
+    formError = '';
     projectId = project?.id ?? state.projects[0]?.id ?? '';
     dialog.showModal();
+  }
+  async function addSession(taskId: string) {
+    if (formBusy) return;
+    formBusy = true;
+    try { const created = await api.newSession(taskId); await refresh(); choose(created.id); }
+    catch (e) { error = message(e); }
+    finally { formBusy = false; }
   }
   async function submitForm(event: SubmitEvent) {
     event.preventDefault();
     if (formBusy) return;
     formBusy = true;
     try {
-      if (formKind === 'project') { await api.project(projectPath.trim()); projectPath = ''; }
+      if (deleting) {
+        const taskIds = new Set(state.tasks.filter((item) => formKind === 'project' ? item.project_id === editingId : item.id === editingId).map((item) => item.id));
+        const removed = state.sessions.filter((item) => formKind === 'session' ? item.id === editingId : taskIds.has(item.task_id));
+        await api.removeWorkspaceItem(formKind, editingId);
+        for (const item of removed) {
+          dirty.delete(item.id);
+          cursors.delete(item.id);
+          delete drafts[item.id];
+          delete timelines[item.id];
+          delete quotaReports[item.id];
+          delete contextReports[item.id];
+          delete reportedModels[item.id];
+        }
+      } else if (editingId) {
+        const name = workspaceName.trim();
+        if (formKind === 'project') await api.editProject(editingId, name, projectPath.trim());
+        else if (formKind === 'task') await api.editTask(editingId, name);
+        else await api.editSession(editingId, name);
+      } else if (formKind === 'project') await api.project(projectPath.trim());
       else {
         const created = await api.task(projectId, taskTitle.trim());
-        await refresh(); choose(created.session.id); taskTitle = '';
+        await refresh(); choose(created.session.id);
       }
+      if (refreshing) await refreshing;
       await refresh(); dialog.close();
-    } catch (e) { formError = message(e); }
+    } catch (e) { formError = deleting ? 'Could not delete this item. Stop any running sessions and try again.' : message(e); }
     finally { formBusy = false; }
   }
   async function loadReview() {
@@ -450,11 +494,13 @@
     {#if loading && !state.projects.length}<p class="muted sidebar-note">Connecting to workspace…</p>{/if}
     {#each state.projects as p}
       <section class="project-group">
-        <div class="project-name" title={p.path}><span class="folder">▱</span>{p.name}</div>
-        {#each state.tasks.filter((t) => t.project_id === p.id) as t}
-          <div class="task-group"><div class="task-label">{t.title}<span class="tiny-status">{t.status.replace('_', ' ')}</span></div>
-            {#each state.sessions.filter((s) => s.task_id === t.id) as s, index}
-              <button class:chosen={selected === s.id} class="session-link" onclick={() => choose(s.id)}><span class="status-dot {s.status}"></span><span>Session {index + 1}<small>{s.status.replace('_', ' ')}</small></span></button>
+        <div class="workspace-row"><div class="project-name" title={p.path}><span class="folder">▱</span>{p.name}</div>{@render itemActions('project', p.id, p.name, p.path)}</div>
+        {#each state.tasks.filter((t) => t.project_id === p.id) as t (t.id)}
+          <div class="task-group">
+            <div class="workspace-row"><div class="task-label">{t.title}<span class="tiny-status">{t.status.replace('_', ' ')}</span></div>{@render itemActions('task', t.id, t.title)}</div>
+            {#each state.sessions.filter((s) => s.task_id === t.id) as s, index (s.id)}
+              {@const label = s.name || `Session ${index + 1}`}
+              <div class="workspace-row"><button type="button" class:chosen={selected === s.id} class="session-link" onclick={() => choose(s.id)}><span class="status-dot {s.status}"></span><span>{label}<small>{s.status.replace('_', ' ')}</small></span></button>{@render itemActions('session', s.id, label)}</div>
             {/each}
           </div>
         {/each}
@@ -470,7 +516,7 @@
     {#if health && engine === 'cli' && needsCliSetup(cli)}<div class="setup-banner"><span>Set up the local Claude Code CLI. No API key is required for local CLI mode.</span><button onclick={() => { void openSettings(); }}>Set up local CLI</button></div>{/if}
     {#if error}<div class="error-banner" role="alert"><span>{error}</span><button onclick={() => { void connect(); }}>Reconnect</button><button class="quiet" aria-label="Dismiss error" onclick={() => error = ''}>×</button></div>{/if}
     {#if session && task}
-      <div class="session-header"><div><div class="eyebrow">WORK SESSION</div><h1>{task.title}</h1><div class="session-meta"><span class="status-dot {session.status}"></span>{session.status.replace('_', ' ')}<span>·</span><span>{new Date(session.created_at).toLocaleString()}</span></div></div><div class="header-actions"><label class="sr-only" for="task-status">Task status</label><select id="task-status" value={task.status} disabled={busy} onchange={(e) => changeStatus(e.currentTarget.value as Task['status'])}><option value="todo">To do</option><option value="in_progress">In progress</option><option value="review">Review</option><option value="done">Done</option></select><button class:chosen={reviewOpen} onclick={() => { reviewOpen = !reviewOpen; if (reviewOpen) void loadReview(); }}>Review changes</button></div></div>
+      <div class="session-header"><div><div class="eyebrow">WORK SESSION</div><h1>{task.title}</h1><div class="session-meta"><span class="status-dot {session.status}"></span>{session.status.replace('_', ' ')}<span>·</span><span>{session.engine_session_id ? 'CLI session linked' : 'Not linked yet'}</span><span>·</span><span>{new Date(session.created_at).toLocaleString()}</span></div></div><div class="header-actions"><label class="sr-only" for="task-status">Task status</label><select id="task-status" value={task.status} disabled={busy} onchange={(e) => changeStatus(e.currentTarget.value as Task['status'])}><option value="todo">To do</option><option value="in_progress">In progress</option><option value="review">Review</option><option value="done">Done</option></select><button class:chosen={reviewOpen} onclick={() => { reviewOpen = !reviewOpen; if (reviewOpen) void loadReview(); }}>Review changes</button></div></div>
       <div class="session-body" class:with-review={reviewOpen}>
         <section class="conversation" aria-label="Session conversation">
 
@@ -505,34 +551,52 @@
                 {#if configOpen}
                   <section class="run-panel" aria-label="Run configuration">
                     <header><strong>Run configuration</strong><button type="button" class="quiet" onclick={() => closeConfig(true)}>Done</button></header>
-                    <div class="model-controls"><label for="engine">Engine</label><select id="engine" value={engine} onchange={(e) => changeEngine(e.currentTarget.value as Engine)} disabled={active || busy}><option value="cli">Local Claude Code CLI{needsCliSetup(cli) ? ' · setup required' : ''}</option><option value="claude">Claude SDK{!health?.engine_available ? ' · setup required' : ''}</option><option value="agy">Antigravity{!agy?.installed ? ' · setup required' : ''}</option><option value="codex">Local Codex CLI{needsCliSetup(codex) ? ' · setup required' : ''}</option><option value="provider">Custom provider</option><option value="demo">Demo</option></select></div>
-            {#if engine === 'provider'}
-              <div class="model-controls"><label for="provider">Provider</label><select id="provider" value={providerId} disabled={active || busy} onchange={(e) => changeProvider(e.currentTarget.value)}><option value="">Select a profile</option>{#each providers as profile}<option value={profile.id}>{profile.name} · {profile.endpoint}{!profile.key_configured ? ' · key missing' : ''}</option>{/each}</select></div>
-              {#if selectedProvider}<p class="storage-warning">Destination: <strong>{selectedProvider.endpoint}</strong><br />{selectedProvider.runtime === 'claude_cli' ? 'Anthropic-compatible gateway via Claude CLI; project tools are disabled.' : 'OpenAI Responses via Codex; Chat Completions is not supported.'} Sending shares this conversation and tool context with that URL. You will be asked to confirm before sending.</p>{/if}
-              {#if providersError}<small class="event-error" role="alert">{providersError}</small>{/if}
-            {/if}
-            {#if engine !== 'demo'}
-              <div class="model-controls">
-                <label for="model">Model</label>
-                <select id="model" value={customModel || (model !== '' && !modelLists[engine]?.models.some((m) => m.id === model)) ? '__custom__' : model} disabled={active || busy} onchange={(e) => { customModel = e.currentTarget.value === '__custom__'; if (!customModel) changeModel(e.currentTarget.value); }}>
-                  <option value="">{engine === 'provider' ? 'Profile default · ' + (selectedProvider?.model ?? 'select a profile') : 'Default · engine chooses'}</option>
-                  {#each modelLists[engine]?.models.filter((m) => m.id !== '') ?? [] as option}<option value={option.id}>{option.name}</option>{/each}
-                  <option value="__custom__">Custom model ID</option>
-                </select>
-                {#if customModel || (model && !modelLists[engine]?.models.some((m) => m.id === model))}<input aria-label="Custom model ID" placeholder="Custom model ID (or leave blank for default)" value={model} oninput={(e) => changeModel(e.currentTarget.value)} disabled={active || busy} maxlength="128" spellcheck={false} autocapitalize="none" />{/if}
-                {#if engine !== 'provider'}<button type="button" disabled={modelLoading[engine]} onclick={() => { if (engine !== 'demo') void loadModels(engine); }}>{modelLoading[engine] ? 'Loading…' : 'Refresh models'}</button>{/if}
-              </div>
-              <small class="engine-hint">{engine === 'provider' ? 'Blank uses the profile model. A custom ID overrides it for this session only. No connection or model discovery is performed.' : engine === 'codex' ? 'Models and reasoning levels come from the installed Codex CLI. Default uses its configuration.' : engine === 'agy' ? 'Model options come from live AGY discovery only; no static AGY model IDs are assumed.' : 'Documented Claude models and aliases. Account access is checked by the engine; custom model IDs are supported.'}</small>
-              {#if effortLevels.length}
-                <div class="model-controls"><label for="effort">Reasoning</label><select id="effort" value={effort} disabled={active || busy} onchange={(e) => effort = e.currentTarget.value}><option value="">Default{modelInfo?.default_effort ? ` · ${modelInfo.default_effort}` : ''}</option>{#each effortLevels as level}<option value={level}>{level}</option>{/each}</select></div>
-              {/if}
-              {#if modelLists[engine]?.error}<small class="engine-hint" role="status">Model discovery unavailable. Refresh models or enter a custom model ID; the engine will verify access.</small>{/if}
-              {#if modelError}<small class="event-error" role="alert">{modelError}</small>{/if}
-            {/if}
+                    <div class="run-fields">
+                      <div class="run-field">
+                        <label for="engine">Engine</label>
+                        <select id="engine" value={engine} onchange={(e) => changeEngine(e.currentTarget.value as Engine)} disabled={active || busy}>
+                          <option value="cli">Claude CLI</option>
+                          <option value="claude">Claude SDK</option>
+                          <option value="agy">Antigravity</option>
+                          <option value="codex">Codex CLI</option>
+                          <option value="provider">Custom provider</option>
+                          <option value="demo">Demo</option>
+                        </select>
+                      </div>
+                      {#if engine === 'provider'}
+                        <div class="run-field">
+                          <label for="provider">Provider profile</label>
+                          <select id="provider" value={providerId} disabled={active || busy} onchange={(e) => changeProvider(e.currentTarget.value)} aria-describedby={selectedProvider ? 'provider-destination' : undefined}>
+                            <option value="">Select a profile</option>
+                            {#each providers as profile (profile.id)}<option value={profile.id}>{profile.name}{!profile.key_configured ? ' · key missing' : ''}</option>{/each}
+                          </select>
+                          {#if selectedProvider}<p id="provider-destination" class="run-destination"><strong>Destination</strong><span>{selectedProvider.endpoint}</span><small>You’ll confirm before sending conversation data and tool context to this provider.</small></p>{/if}
+                          {#if providersError}<small class="event-error" role="alert">{providersError}</small>{/if}
+                        </div>
+                      {/if}
+                      {#if engine !== 'demo'}
+                        <div class="run-field">
+                          <div class="run-field-heading"><label for="model">Model</label>{#if engine !== 'provider'}<button class="quiet" type="button" disabled={modelLoading[engine]} onclick={() => { if (engine !== 'demo') void loadModels(engine); }}>{modelLoading[engine] ? 'Loading…' : 'Refresh models'}</button>{/if}</div>
+                          <select id="model" value={customModel || (model !== '' && !modelLists[engine]?.models.some((m) => m.id === model)) ? '__custom__' : model} disabled={active || busy} onchange={(e) => { customModel = e.currentTarget.value === '__custom__'; if (!customModel) changeModel(e.currentTarget.value); }}>
+                            <option value="">{engine === 'provider' ? 'Default · profile model' : 'Default · engine chooses'}</option>
+                            {#each modelLists[engine]?.models.filter((m) => m.id !== '') ?? [] as option (option.id)}<option value={option.id}>{option.name}</option>{/each}
+                            <option value="__custom__">Custom model ID</option>
+                          </select>
+                          {#if customModel || (model && !modelLists[engine]?.models.some((m) => m.id === model))}
+                            <label for="custom-model">Custom model ID</label><input id="custom-model" placeholder="Enter a model ID" value={model} oninput={(e) => changeModel(e.currentTarget.value)} disabled={active || busy} maxlength="128" spellcheck={false} autocapitalize="none" aria-invalid={!!modelError} />
+                          {/if}
+                          {#if modelLists[engine]?.error}<small class="run-help" role="status">Could not load models. Refresh or enter a custom ID.</small>{:else if engine === 'provider' && selectedProvider}<small class="run-help">Profile model: {selectedProvider.model}</small>{/if}
+                          {#if modelError}<small class="event-error" role="alert">{modelError}</small>{/if}
+                        </div>
+                        {#if effortLevels.length}
+                          <div class="run-field"><label for="effort">Reasoning</label><select id="effort" value={effort} disabled={active || busy} onchange={(e) => effort = e.currentTarget.value}><option value="">{modelInfo?.variant_effort ? 'Choose a level' : `Default${modelInfo?.default_effort ? ` · ${modelInfo.default_effort}` : ''}`}</option>{#each effortLevels as level (level)}<option value={level}>{level.charAt(0).toUpperCase() + level.slice(1)}</option>{/each}</select></div>
+                        {/if}
+                      {/if}
+                    </div>
                   </section>
                 {/if}
               </details>
-              <div class="send-actions"><Quota {engine} windows={matchesLastRun ? quotaReports[selected] ?? [] : []} /><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready || !!modelError}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div>
+              <div class="send-actions"><Quota {engine} windows={matchesLastRun ? quotaReports[selected] ?? [] : []} context={matchesLastRun ? contextReports[selected] : undefined} onInspect={engine === 'cli' && matchesLastRun && session.engine_session_id && !active && !busy && ready ? send : undefined} /><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready || !!modelError}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div>
             </div>
             {#if configOpen && engine === 'agy' && agy?.installed}<small class="engine-hint">AGY is installed; authentication is unknown. Sending is enabled. If login is needed, run <code>agy</code> in your own terminal and complete its official login flow, then recheck Settings.</small>{/if}
             {#if !ready}<small class="engine-hint">{engine === 'cli' ? 'Local CLI needs installation or terminal login.' : engine === 'agy' ? 'AGY needs installation on the backend machine.' : engine === 'codex' ? 'Codex needs installation or terminal login: codex login.' : engine === 'provider' ? 'Select a configured profile and install its corresponding CLI.' : 'Optional API / SDK mode needs configuration.'} <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Open settings</button> Or select Demo for a simulation.</small>{:else if configOpen && engine === 'cli' && cli?.authenticated === null}<small class="engine-hint">CLI authentication could not be verified. Sending is enabled; the CLI will decide whether login is required. Recheck in Settings.</small>{/if}
@@ -657,4 +721,35 @@
 
 <dialog bind:this={removeDialog} aria-labelledby="remove-provider-title" oncancel={(e) => { if (providerSaving) e.preventDefault(); }}><h2 id="remove-provider-title">Remove provider?</h2><p>Remove {removeProfile?.name} and its saved key from the system keyring?</p><p>{removeProfile?.endpoint}</p><div class="dialog-actions"><button disabled={providerSaving} onclick={() => removeDialog.close()}>Cancel</button><button class="primary" disabled={providerSaving} onclick={() => { void deleteProvider(); }}>Remove provider</button></div></dialog>
 
-<dialog bind:this={dialog} oncancel={(e) => { if (formBusy) e.preventDefault(); }}><form onsubmit={submitForm}><div class="dialog-heading"><h2>{formKind === 'project' ? 'Add a project' : 'Create a task'}</h2><button type="button" class="quiet" disabled={formBusy} aria-label="Close dialog" onclick={() => dialog.close()}>×</button></div>{#if formKind === 'project'}<p class="muted">Use an absolute path on the backend machine.</p><label for="project-path">Project path</label><input id="project-path" bind:value={projectPath} required placeholder="/path/to/your/project" disabled={formBusy} />{:else}<label for="task-project">Project</label><select id="task-project" bind:value={projectId} required disabled={formBusy}>{#each state.projects as p}<option value={p.id}>{p.name}</option>{/each}</select><label for="task-title">Task title</label><input id="task-title" bind:value={taskTitle} required maxlength="300" placeholder="What would you like to build?" disabled={formBusy} />{/if}{#if formError}<p class="event-error" role="alert">{formError}</p>{/if}<div class="dialog-actions"><button type="button" disabled={formBusy} onclick={() => dialog.close()}>Cancel</button><button class="primary" disabled={formBusy || (formKind === 'project' ? !projectPath.trim() : !taskTitle.trim() || !projectId)}>{formBusy ? 'Creating…' : formKind === 'project' ? 'Add project' : 'Create task'}</button></div></form></dialog>
+{#snippet itemActions(kind: ItemKind, id: string, name: string, path = '')}
+  <details class="workspace-actions">
+    <summary aria-label={`Manage ${kind} ${name}`} title={`Manage ${kind}`}>⋯</summary>
+    <div class="workspace-action-buttons">
+      {#if kind === 'task'}<button type="button" class="quiet" disabled={formBusy} onclick={(event) => { event.currentTarget.closest('details')?.removeAttribute('open'); void addSession(id); }}>New session</button>{/if}
+      <button type="button" class="quiet" onclick={(event) => { event.currentTarget.closest('details')?.removeAttribute('open'); openForm(kind, id, name, path); }}>Edit</button>
+      <button type="button" class="quiet workspace-delete" onclick={(event) => { event.currentTarget.closest('details')?.removeAttribute('open'); openForm(kind, id, name, path, true); }}>Delete</button>
+    </div>
+  </details>
+{/snippet}
+
+<dialog bind:this={dialog} aria-labelledby="workspace-dialog-title" oncancel={(e) => { if (formBusy) e.preventDefault(); }}>
+  <form onsubmit={submitForm}>
+    <div class="dialog-heading"><h2 id="workspace-dialog-title">{formTitle}</h2><button type="button" class="quiet" disabled={formBusy} aria-label="Close dialog" onclick={() => dialog.close()}>×</button></div>
+    {#if deleting}
+      <p>Delete <strong>{workspaceName}</strong>{formKind !== 'session' ? ' and its sessions' : ''}? This removes the conversation history and drafts from Agent Desk. Project files and native CLI sessions are not deleted.</p>
+    {:else if editingId}
+      <label for="workspace-name">{formKind === 'task' ? 'Task title' : 'Name'}</label><input id="workspace-name" bind:value={workspaceName} required maxlength="200" disabled={formBusy} />
+      {#if formKind === 'project'}
+        <label for="project-path">Project path</label><input id="project-path" bind:value={projectPath} required disabled={formBusy} />
+        <p class="muted">Projects with conversation history keep their original directory. Add a new project to work in a different directory.</p>
+      {/if}
+    {:else if formKind === 'project'}
+      <label for="project-path">Project path</label><input id="project-path" bind:value={projectPath} required placeholder="/path/to/your/project" disabled={formBusy} />
+    {:else}
+      <label for="task-project">Project</label><select id="task-project" bind:value={projectId} required disabled={formBusy}>{#each state.projects as p}<option value={p.id}>{p.name}</option>{/each}</select>
+      <label for="task-title">Task title</label><input id="task-title" bind:value={taskTitle} required maxlength="200" disabled={formBusy} />
+    {/if}
+    {#if formError}<p class="event-error" role="alert">{formError}</p>{/if}
+    <div class="dialog-actions"><button type="button" disabled={formBusy} onclick={() => dialog.close()}>Cancel</button><button class:primary={!deleting} class:workspace-delete={deleting} disabled={formBusy || (!deleting && (editingId ? !workspaceName.trim() || (formKind === 'project' && !projectPath.trim()) : formKind === 'project' ? !projectPath.trim() : !taskTitle.trim() || !projectId))}>{formBusy ? 'Please wait…' : deleting ? `Delete ${formKind}` : editingId ? 'Save changes' : formKind === 'project' ? 'Add project' : 'Create task'}</button></div>
+  </form>
+</dialog>

@@ -1,4 +1,4 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -27,6 +27,7 @@ pub struct Task {
 pub struct Session {
     pub id: String,
     pub task_id: String,
+    pub name: Option<String>,
     pub status: String,
     pub engine_session_id: Option<String>,
     pub engine_mode: Option<String>,
@@ -36,6 +37,72 @@ pub struct Session {
     pub draft: String,
     pub created_at: String,
 }
+const SESSION_FIELDS: &str = "id,task_id,name,status,engine_session_id,draft,created_at,engine_mode,model,provider_id,effort";
+
+impl Session {
+    fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            task_id: r.get(1)?,
+            name: r.get(2)?,
+            status: r.get(3)?,
+            engine_session_id: r.get(4)?,
+            draft: r.get(5)?,
+            created_at: r.get(6)?,
+            engine_mode: r.get(7)?,
+            model: r.get(8)?,
+            provider_id: r.get(9)?,
+            effort: r.get(10)?,
+        })
+    }
+
+    fn insert(c: &Connection, task: &str) -> Result<Self, String> {
+        let id = Uuid::new_v4().to_string();
+        c.query_row(
+            &format!("INSERT INTO sessions(id,task_id) VALUES(?1,?2) RETURNING {SESSION_FIELDS}"),
+            params![id, task],
+            Self::from_row,
+        )
+        .map_err(err)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Entity {
+    Project,
+    Task,
+    Session,
+}
+
+#[derive(Debug)]
+pub enum MutationError {
+    NotFound(Entity),
+    Conflict(&'static str),
+    Database(String),
+}
+
+impl From<String> for MutationError {
+    fn from(message: String) -> Self {
+        Self::Database(message)
+    }
+}
+
+impl From<rusqlite::Error> for MutationError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(err(error))
+    }
+}
+
+impl Entity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Project => "Project",
+            Self::Task => "Task",
+            Self::Session => "Session",
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct Event {
     pub id: i64,
@@ -62,7 +129,7 @@ impl Store {
             .map_err(err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)?;
-        for column in ["engine_mode", "model", "provider_id", "effort"] {
+        for column in ["engine_mode", "model", "provider_id", "effort", "name"] {
             if !columns.iter().any(|name| name == column) {
                 c.execute(
                     &format!("ALTER TABLE sessions ADD COLUMN {column} TEXT"),
@@ -79,6 +146,23 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
     {
+        self.call(f).await
+    }
+
+    pub async fn mutate<T, F>(&self, f: F) -> Result<T, MutationError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, MutationError> + Send + 'static,
+    {
+        self.call(f).await
+    }
+
+    async fn call<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<String> + Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
+    {
         let c = self.0.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = c
@@ -92,14 +176,45 @@ impl Store {
 
     pub async fn state(&self) -> Result<Value, String> {
         self.run(|c| {
-            let projects = c.prepare("SELECT id,name,path FROM projects ORDER BY name").map_err(err)?
-                .query_map([], |r| Ok(Project{id:r.get(0)?,name:r.get(1)?,path:r.get(2)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
-            let tasks = c.prepare("SELECT id,project_id,title,status FROM tasks ORDER BY rowid DESC").map_err(err)?
-                .query_map([], |r| Ok(Task{id:r.get(0)?,project_id:r.get(1)?,title:r.get(2)?,status:r.get(3)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
-            let sessions = c.prepare("SELECT id,task_id,status,engine_session_id,draft,created_at,engine_mode,model,provider_id,effort FROM sessions ORDER BY rowid DESC").map_err(err)?
-                .query_map([], |r| Ok(Session{id:r.get(0)?,task_id:r.get(1)?,status:r.get(2)?,engine_session_id:r.get(3)?,draft:r.get(4)?,created_at:r.get(5)?,engine_mode:r.get(6)?,model:r.get(7)?,provider_id:r.get(8)?,effort:r.get(9)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+            let projects = c
+                .prepare("SELECT id,name,path FROM projects ORDER BY name")
+                .map_err(err)?
+                .query_map([], |r| {
+                    Ok(Project {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        path: r.get(2)?,
+                    })
+                })
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)?;
+            let tasks = c
+                .prepare("SELECT id,project_id,title,status FROM tasks ORDER BY rowid DESC")
+                .map_err(err)?
+                .query_map([], |r| {
+                    Ok(Task {
+                        id: r.get(0)?,
+                        project_id: r.get(1)?,
+                        title: r.get(2)?,
+                        status: r.get(3)?,
+                    })
+                })
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)?;
+            let sessions = c
+                .prepare(&format!(
+                    "SELECT {SESSION_FIELDS} FROM sessions ORDER BY rowid DESC"
+                ))
+                .map_err(err)?
+                .query_map([], Session::from_row)
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)?;
             Ok(json!({"projects":projects,"tasks":tasks,"sessions":sessions}))
-        }).await
+        })
+        .await
     }
 
     pub async fn project(&self, path: String) -> Result<Project, String> {
@@ -127,14 +242,167 @@ impl Store {
     pub async fn task(&self, project: String, title: String) -> Result<Value, String> {
         self.run(move |c| {
             let tx = c.transaction().map_err(err)?;
-            let task = Task{id:Uuid::new_v4().to_string(),project_id:project,title,status:"todo".into()};
-            let id = Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO tasks(id,project_id,title) VALUES(?1,?2,?3)",params![task.id,task.project_id,task.title]).map_err(err)?;
-            tx.execute("INSERT INTO sessions(id,task_id) VALUES(?1,?2)",params![id,task.id]).map_err(err)?;
-            let created: String = tx.query_row("SELECT created_at FROM sessions WHERE id=?1",[&id],|r|r.get(0)).map_err(err)?;
+            let task = Task {
+                id: Uuid::new_v4().to_string(),
+                project_id: project,
+                title,
+                status: "todo".into(),
+            };
+            tx.execute(
+                "INSERT INTO tasks(id,project_id,title) VALUES(?1,?2,?3)",
+                params![task.id, task.project_id, task.title],
+            )
+            .map_err(err)?;
+            let session = Session::insert(&tx, &task.id)?;
             tx.commit().map_err(err)?;
-            Ok(json!({"task":task,"session":Session{id,task_id:task.id,status:"idle".into(),engine_session_id:None,engine_mode:None,model:None,provider_id:None,effort:None,draft:String::new(),created_at:created}}))
-        }).await
+            Ok(json!({"task":task,"session":session}))
+        })
+        .await
+    }
+
+    pub async fn create_session(&self, task: String) -> Result<Session, MutationError> {
+        self.mutate(move |c| {
+            if !c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)",
+                [&task],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(MutationError::NotFound(Entity::Task));
+            }
+            Ok(Session::insert(c, &task)?)
+        })
+        .await
+    }
+
+    pub fn update_project(
+        c: &mut Connection,
+        id: String,
+        name: String,
+        new_path: Option<String>,
+        running: bool,
+    ) -> Result<Project, MutationError> {
+        let tx = c.transaction()?;
+        let old_path: String = tx
+            .query_row("SELECT path FROM projects WHERE id=?1", [&id], |r| r.get(0))
+            .optional()?
+            .ok_or(MutationError::NotFound(Entity::Project))?;
+        let path = new_path.unwrap_or_else(|| old_path.clone());
+        if path != old_path {
+            if running {
+                return Err(MutationError::Conflict(
+                    "Stop the active run before changing the project path",
+                ));
+            }
+            let has_history: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN tasks t ON s.task_id=t.id
+                 WHERE t.project_id=?1 AND (s.engine_mode IS NOT NULL OR s.engine_session_id IS NOT NULL
+                   OR s.status<>'idle' OR s.baseline<>''
+                   OR EXISTS(SELECT 1 FROM events e WHERE e.session_id=s.id)))",
+                [&id], |r| r.get(0),
+            )?;
+            if has_history {
+                return Err(MutationError::Conflict(
+                    "Cannot change the path of a project with session history",
+                ));
+            }
+            let duplicate: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE path=?1)",
+                [&path],
+                |r| r.get(0),
+            )?;
+            if duplicate {
+                return Err(MutationError::Conflict(
+                    "That directory is already registered as a project",
+                ));
+            }
+        }
+        tx.execute(
+            "UPDATE projects SET name=?2,path=?3 WHERE id=?1",
+            params![id, name, path],
+        )?;
+        tx.commit()?;
+        Ok(Project { id, name, path })
+    }
+
+    pub async fn update_task(&self, id: String, title: String) -> Result<Task, MutationError> {
+        self.mutate(move |c| {
+            c.query_row(
+                "UPDATE tasks SET title=?2 WHERE id=?1 RETURNING id,project_id,title,status",
+                params![id, title],
+                |r| {
+                    Ok(Task {
+                        id: r.get(0)?,
+                        project_id: r.get(1)?,
+                        title: r.get(2)?,
+                        status: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(MutationError::NotFound(Entity::Task))
+        })
+        .await
+    }
+
+    pub async fn update_session(&self, id: String, name: String) -> Result<Session, MutationError> {
+        self.mutate(move |c| {
+            c.query_row(
+                &format!("UPDATE sessions SET name=?2 WHERE id=?1 RETURNING {SESSION_FIELDS}"),
+                params![id, name],
+                Session::from_row,
+            )
+            .optional()?
+            .ok_or(MutationError::NotFound(Entity::Session))
+        })
+        .await
+    }
+
+    pub fn delete(
+        c: &mut Connection,
+        entity: Entity,
+        id: String,
+        is_running: impl Fn(&str) -> bool,
+    ) -> Result<(), MutationError> {
+        let tx = c.transaction()?;
+        let (table, selector) = match entity {
+            Entity::Project => (
+                "projects",
+                "SELECT s.id FROM sessions s JOIN tasks t ON s.task_id=t.id WHERE t.project_id=?1",
+            ),
+            Entity::Task => ("tasks", "SELECT id FROM sessions WHERE task_id=?1"),
+            Entity::Session => ("sessions", "SELECT id FROM sessions WHERE id=?1"),
+        };
+        {
+            let mut stmt = tx.prepare(selector)?;
+            let mut sessions = stmt.query([&id])?;
+            while let Some(row) = sessions.next()? {
+                let session: String = row.get(0)?;
+                if is_running(&session) {
+                    return Err(MutationError::Conflict(
+                        "Stop the active run before deleting",
+                    ));
+                }
+            }
+        }
+        tx.execute(
+            &format!("DELETE FROM events WHERE session_id IN ({selector})"),
+            [&id],
+        )?;
+        if !matches!(entity, Entity::Session) {
+            tx.execute(
+                &format!("DELETE FROM sessions WHERE id IN ({selector})"),
+                [&id],
+            )?;
+        }
+        if matches!(entity, Entity::Project) {
+            tx.execute("DELETE FROM tasks WHERE project_id=?1", [&id])?;
+        }
+        let deleted = tx.execute(&format!("DELETE FROM {table} WHERE id=?1"), [&id])?;
+        if deleted == 0 {
+            return Err(MutationError::NotFound(entity));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub async fn context(
@@ -193,20 +461,21 @@ mod tests {
     fn legacy_session_schema_migrates_idempotently() {
         let path = std::env::temp_dir().join(format!("agent-desk-schema-{}", Uuid::new_v4()));
         let connection = Connection::open(&path).unwrap();
-        connection.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'idle',engine_session_id TEXT,draft TEXT NOT NULL DEFAULT '',baseline TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);").unwrap();
+        connection.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'idle',engine_session_id TEXT,draft TEXT NOT NULL DEFAULT '',baseline TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            INSERT INTO sessions(id,task_id,engine_session_id,draft) VALUES('legacy','task','native-id','kept draft');").unwrap();
         drop(connection);
         for _ in 0..2 {
             drop(Store::open(&path).unwrap());
         }
         let connection = Connection::open(&path).unwrap();
-        let count: i64 = connection
+        let saved: (Option<String>, String, String) = connection
             .query_row(
-                "SELECT count(*) FROM pragma_table_info('sessions') WHERE name='engine_mode'",
+                "SELECT name,engine_session_id,draft FROM sessions WHERE id='legacy'",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(saved, (None, "native-id".into(), "kept draft".into()));
         drop(connection);
         let _ = std::fs::remove_file(path);
     }

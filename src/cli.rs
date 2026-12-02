@@ -465,8 +465,13 @@ async fn run_binary(
                         let sid = sid.to_owned(); let id = id.to_owned();
                         app.store.run(move |c| { c.execute("UPDATE sessions SET engine_session_id=?2 WHERE id=?1", rusqlite::params![id,sid]).map_err(err)?; Ok(()) }).await?;
                     }
-                    if gateway.is_none() && let Some(windows) = crate::catalog::claude_quota(&m) {
-                        app.store.event(id.into(), "quota", json!({"windows":windows})).await?;
+                    if gateway.is_none() {
+                        if let Some(windows) = crate::catalog::claude_quota(&m) {
+                            app.store.event(id.into(), "quota", json!({"windows":windows})).await?;
+                        }
+                        if let Some(context) = crate::catalog::claude_context(&m) {
+                            app.store.event(id.into(), "context_usage", context).await?;
+                        }
                     }
                     for (kind, payload) in state.event(&m) { app.store.event(id.into(), kind, payload).await?; }
                 }

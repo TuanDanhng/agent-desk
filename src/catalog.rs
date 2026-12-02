@@ -182,6 +182,13 @@ fn quota_windows(result: &Value) -> Value {
     json!(windows)
 }
 
+pub fn claude_context(message: &Value) -> Option<Value> {
+    let context = &message["context_usage"];
+    let used = context["total_tokens"].as_u64()?;
+    let limit = context["raw_max_tokens"].as_u64()?;
+    (limit > 0).then(|| json!({"used":used,"limit":limit}))
+}
+
 pub fn claude_quota(message: &Value) -> Option<Value> {
     let limits = message["usage_report"]["rate_limits"]["limits"].as_array()?;
     let windows: Vec<_> = limits.iter().take(24).filter_map(|row| {

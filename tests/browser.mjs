@@ -108,8 +108,26 @@ try {
   await config.click();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await page.screenshot({ path: '/tmp/agent-desk-mobile.png', fullPage: true });
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const manage = (label) => page.getByLabel(label, { exact: true });
+  const workspaceDialog = page.getByRole('dialog');
+  await manage('Manage task Verify local workflow').click();
+  await page.getByRole('button', { name: 'New session', exact: true }).click();
+  await page.locator('.session-link').nth(1).waitFor();
+  const selectedRow = page.locator('.workspace-row').filter({ has: page.locator('.session-link.chosen') });
+  await selectedRow.locator('summary').click();
+  await selectedRow.getByRole('button', { name: 'Edit', exact: true }).click();
+  await workspaceDialog.getByLabel('Name', { exact: true }).fill('Disposable session');
+  await workspaceDialog.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: /^Disposable session/ }).waitFor();
+  await manage('Manage session Disposable session').click();
+  await selectedRow.getByRole('button', { name: 'Delete', exact: true }).click();
+  await workspaceDialog.getByRole('button', { name: 'Delete session' }).click();
+  await page.getByRole('button', { name: /^Disposable session/ }).waitFor({ state: 'detached' });
+  await page.getByText('Turn complete', { exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('Browser workflow passed: project, task, demo permission, review, persisted draft, responsive layout.');
+  console.log('Browser workflow passed: chat, quota, responsive layout, create/rename/delete session and history retention.');
 } finally {
   await browser?.close();
   server.kill('SIGTERM');

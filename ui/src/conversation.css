@@ -24,9 +24,16 @@
   animation: run-panel-in .15s ease-out;
 }
 .run-panel header { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: .85rem; }
-.run-panel .model-controls { display: grid; grid-template-columns: 5rem minmax(0, 1fr); }
-.run-panel .model-controls :is(select, input, button) { min-width: 0; font-size: .8125rem; }
-.run-panel .model-controls :is(input, button) { grid-column: 2; }
+.run-fields { display: grid; gap: 14px; margin-top: 12px; }
+.run-field { display: grid; min-width: 0; gap: 5px; }
+.run-field label { font-size: .75rem; font-weight: 650; color: var(--muted); }
+.run-field :is(select, input) { width: 100%; min-height: 36px; font: inherit; font-size: .8125rem; }
+.run-field-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.run-field-heading button { padding: 3px 6px; font-size: .75rem; }
+.run-help, .run-destination { color: var(--muted); font-size: .75rem; overflow-wrap: anywhere; }
+.run-destination { display: grid; gap: 3px; margin: 2px 0 0; padding: 8px 10px; background: var(--input); border-inline-start: 2px solid var(--warning-line); border-radius: 5px; }
+.run-destination :is(strong, span) { color: var(--text); }
+.run-destination small { font-size: inherit; }
 .send-actions { flex: none; }
 @keyframes run-panel-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 .timeline { overscroll-behavior-y: contain; }
@@ -56,6 +63,16 @@
   padding: 12px; border: 1px solid var(--line); border-radius: 10px;
   background: var(--panel); box-shadow: var(--shadow); font-size: .8125rem;
 }
+.workspace-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.workspace-row > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.workspace-row .project-name { margin-bottom: 4px; }
+.workspace-actions { flex: none; text-align: end; }
+.workspace-actions summary { cursor: pointer; list-style: none; display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; color: var(--muted); }
+.workspace-actions summary::-webkit-details-marker { display: none; }
+.workspace-actions summary:hover, .workspace-actions[open] summary { background: var(--raised); color: var(--text); }
+.workspace-action-buttons { display: grid; text-align: start; }
+.workspace-action-buttons button { text-align: start; }
+button.workspace-delete { color: var(--error); }
 .quota-panel :is(p, ul) { margin: 8px 0; }
 .quota-panel ul { list-style: none; padding: 0; }
 .quota-panel li { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; padding: 6px 0; }

@@ -13,13 +13,13 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
 };
 use engine::Runs;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
-use store::{Store, err};
+use store::{Entity, MutationError, Store, err};
 use tokio::sync::Mutex;
 use tower_http::{
     services::{ServeDir, ServeFile},
@@ -40,6 +40,24 @@ struct Error(StatusCode, String);
 impl From<String> for Error {
     fn from(s: String) -> Self {
         Self(StatusCode::BAD_REQUEST, s)
+    }
+}
+impl From<MutationError> for Error {
+    fn from(error: MutationError) -> Self {
+        match error {
+            MutationError::NotFound(entity) => Self(
+                StatusCode::NOT_FOUND,
+                format!("{} not found", entity.label()),
+            ),
+            MutationError::Conflict(message) => Self(StatusCode::CONFLICT, message.into()),
+            MutationError::Database(message) => {
+                tracing::error!(%message, "Workspace database mutation failed");
+                Self(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Database update failed".into(),
+                )
+            }
+        }
     }
 }
 impl IntoResponse for Error {
@@ -91,8 +109,18 @@ fn router(app: App, ui: PathBuf) -> Router {
         .route("/settings", get(get_settings).put(save_settings))
         .route("/settings/migrate", post(migrate_settings))
         .route("/projects", post(project))
+        .route(
+            "/projects/{id}",
+            patch(update_project).delete(delete_project),
+        )
         .route("/tasks", post(task))
+        .route("/tasks/{id}", patch(update_task).delete(delete_task))
         .route("/tasks/{id}/status", post(task_status))
+        .route("/tasks/{id}/sessions", post(create_session))
+        .route(
+            "/sessions/{id}",
+            patch(update_session).delete(delete_session),
+        )
         .route("/sessions/{id}/events", get(events))
         .route("/sessions/{id}/send", post(send))
         .route("/sessions/{id}/stop", post(stop))
@@ -227,6 +255,124 @@ async fn project(
         a.store.project(path.to_string_lossy().to_string()).await?,
     ))
 }
+fn label(value: &str, field: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 200 || value.chars().any(char::is_control) {
+        return Err(format!("{field} must contain 1–200 bytes without control characters").into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Deserialize)]
+struct ProjectUpdate {
+    name: String,
+    path: Option<String>,
+}
+
+async fn update_project(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Json(p): Json<ProjectUpdate>,
+) -> Result<Json<store::Project>> {
+    let name = label(&p.name, "Project name")?;
+    let path = if let Some(path) = p.path {
+        if !std::path::Path::new(&path).is_absolute() || path.chars().any(char::is_control) {
+            return Err(
+                "Project path must be absolute and contain no control characters"
+                    .to_string()
+                    .into(),
+            );
+        }
+        let path = tokio::fs::canonicalize(&path)
+            .await
+            .map_err(|_| "Project path must be an existing directory".to_string())?;
+        if !tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
+            return Err("Project path must be an existing directory"
+                .to_string()
+                .into());
+        }
+        Some(
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "Project path must be valid UTF-8".to_string())?,
+        )
+    } else {
+        None
+    };
+    // Move the guard into the blocking DB job so cancellation cannot unlock it
+    // while a change is still pending. Engine startup takes this same lock.
+    let runs = a.runs.lock_owned().await;
+    Ok(Json(
+        a.store
+            .mutate(move |c| {
+                let running = runs.values().any(|r| r.project_id == id);
+                let result = Store::update_project(c, id, name, path, running);
+                drop(runs);
+                result
+            })
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct TaskUpdate {
+    title: String,
+}
+
+async fn update_task(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Json(p): Json<TaskUpdate>,
+) -> Result<Json<store::Task>> {
+    let title = label(&p.title, "Task title")?;
+    Ok(Json(a.store.update_task(id, title).await?))
+}
+
+#[derive(Deserialize)]
+struct SessionCreate {}
+
+async fn create_session(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Json(_): Json<SessionCreate>,
+) -> Result<Json<store::Session>> {
+    Ok(Json(a.store.create_session(id).await?))
+}
+
+#[derive(Deserialize)]
+struct SessionUpdate {
+    name: String,
+}
+
+async fn update_session(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Json(p): Json<SessionUpdate>,
+) -> Result<Json<store::Session>> {
+    let name = label(&p.name, "Session name")?;
+    Ok(Json(a.store.update_session(id, name).await?))
+}
+
+async fn delete_entity(a: App, entity: Entity, id: String) -> Result<Json<Value>> {
+    let runs = a.runs.lock_owned().await;
+    a.store
+        .mutate(move |c| Store::delete(c, entity, id, |sid| runs.contains_key(sid)))
+        .await?;
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn delete_project(State(a): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
+    delete_entity(a, Entity::Project, id).await
+}
+
+async fn delete_task(State(a): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
+    delete_entity(a, Entity::Task, id).await
+}
+
+async fn delete_session(State(a): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
+    delete_entity(a, Entity::Session, id).await
+}
+
 #[derive(Deserialize)]
 struct TaskInput {
     project_id: String,

@@ -1,9 +1,11 @@
 <script lang="ts">
   import { api } from './lib/api';
-  import type { Engine, QuotaWindow } from './lib/types';
+  import type { Engine, QuotaWindow, ContextUsage } from './lib/types';
 
   export let engine: Engine;
   export let windows: QuotaWindow[] = [];
+  export let context: ContextUsage | undefined = undefined;
+  export let onInspect: ((command: "/usage" | "/context") => void) | undefined = undefined;
   let codex: QuotaWindow[] = [];
   let loading = false;
   let failed = false;
@@ -44,6 +46,11 @@
         <p>No quota reported for this session. Use <code>/usage</code> in Claude Code to check plan usage.</p>
       {:else if engine === 'codex'}<p>{failed ? 'Could not read Codex limits. Check your CLI login and try again.' : 'Codex did not report any percentage-based limits.'}</p>
       {:else}<p>This engine does not report remaining quota to Agent Desk. Check your provider’s usage page.</p>{/if}
+      {#if context}
+        <p><strong>Session context</strong><br />{context.used.toLocaleString()} / {context.limit.toLocaleString()} tokens</p>
+        <small>Last reported by Claude Code. This is not account quota.</small>
+      {/if}
+      {#if onInspect}<div class="button-row"><button type="button" onclick={() => onInspect?.('/usage')}>Check usage</button><button type="button" onclick={() => onInspect?.('/context')}>Check context</button></div>{/if}
       {#if engine === 'codex'}<button class="quiet" type="button" disabled={loading} onclick={refresh}>Refresh</button>{:else if current.length}<small>Last reported for this session; not a live balance.</small>{/if}
     </div>
   </details>

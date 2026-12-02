@@ -95,8 +95,8 @@ pub async fn start(
     let gateway = provider.as_ref().is_some_and(|(profile, _)| {
         profile.options.runtime == crate::providers::Runtime::ClaudeCli
     });
-    let (project, path, mut resume, _) = app.store.context(id.clone()).await?;
     let mut runs = app.runs.lock().await;
+    let (project, path, mut resume, _) = app.store.context(id.clone()).await?;
     if runs.values().any(|r| r.project_id == project) {
         return Err("A session is already running in this project".into());
     }
@@ -156,7 +156,17 @@ pub async fn start(
     let (sender, receiver) = mpsc::channel(32);
     let baseline = git(&path, &["status", "--porcelain=v1"]).await;
     let sid = id.clone();
-    app.store.run(move|c| {c.execute("UPDATE sessions SET status='running',baseline=?2,draft='' WHERE id=?1",rusqlite::params![sid,baseline]).map_err(err)?;c.execute("UPDATE tasks SET status='in_progress' WHERE id=(SELECT task_id FROM sessions WHERE id=?1)",[sid]).map_err(err)?;Ok(())}).await?;
+    let inspection =
+        engine == "cli" && resume.is_some() && matches!(prompt.as_str(), "/usage" | "/context");
+    app.store.run(move|c| {
+        if inspection {
+            c.execute("UPDATE sessions SET status='running' WHERE id=?1",[sid]).map_err(err)?;
+        } else {
+            c.execute("UPDATE sessions SET status='running',baseline=?2,draft='' WHERE id=?1",rusqlite::params![sid,baseline]).map_err(err)?;
+            c.execute("UPDATE tasks SET status='in_progress' WHERE id=(SELECT task_id FROM sessions WHERE id=?1)",[sid]).map_err(err)?;
+        }
+        Ok(())
+    }).await?;
     app.store
         .event(id.clone(), "user", json!({"text":prompt}))
         .await?;
@@ -217,8 +227,10 @@ pub async fn start(
             Ok(true) => {
                 let _ = app.store.status(id.clone(), "idle").await;
                 let _ = app.store.event(id.clone(), "done", json!({})).await;
-                let sid = id.clone();
-                let _=app.store.run(move|c|{c.execute("UPDATE tasks SET status='review' WHERE id=(SELECT task_id FROM sessions WHERE id=?1)",[sid]).map_err(err)?;Ok(())}).await;
+                if !inspection {
+                    let sid = id.clone();
+                    let _=app.store.run(move|c|{c.execute("UPDATE tasks SET status='review' WHERE id=(SELECT task_id FROM sessions WHERE id=?1)",[sid]).map_err(err)?;Ok(())}).await;
+                }
             }
             Ok(false) => {
                 let _ = app.store.status(id.clone(), "interrupted").await;
@@ -368,6 +380,9 @@ async fn bridge(
                         let m=&value["message"];
                         if let Some(windows) = crate::catalog::claude_quota(m) {
                             app.store.event(id.into(), "quota", json!({"windows":windows})).await?;
+                        }
+                        if let Some(context) = crate::catalog::claude_context(m) {
+                            app.store.event(id.into(), "context_usage", context).await?;
                         }
                         if m["type"] == "system" && m["subtype"] == "init"
                             && let Some(model) = m["model"].as_str().filter(|model| !model.trim().is_empty() && model.len() <= 128 && !model.chars().any(char::is_control))
