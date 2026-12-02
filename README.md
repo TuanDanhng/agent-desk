@@ -4,7 +4,7 @@
 
 A local-first workspace for coding-agent tasks, conversations, approvals, and Git review.
 
-**Version 0.2.0 · early alpha.** The primary engine is your locally installed Claude Code CLI; the API / SDK engine remains optional. Ubuntu 24.04 amd64 packages bundle the desktop, backend, frontend, and optional SDK runtime, but not a host CLI installation or login. Release assets are published only after package checks; see release notes for the exact verification scope. CLI and SDK lifecycle tests run offline; real-user authentication and paid model execution are not end-to-end verified.
+**Version 0.3.0 · early alpha.** Use your locally installed Claude Code CLI or Antigravity `agy` through its official ACP interface; the API / SDK engine remains optional. Ubuntu 24.04 amd64 packages bundle the desktop, backend, frontend, and optional SDK runtime, but not a host CLI installation or login. Release assets are published only after package checks; see release notes for the exact verification scope. CLI and SDK lifecycle tests run offline; real-user authentication and paid model execution are not end-to-end verified.
 
 ![Agent Desk workspace in deterministic demo mode](docs/workspace.png)
 
@@ -57,13 +57,19 @@ Open the `AGENT_DESK_URL` printed at startup. It contains a local access token: 
 
 The demo makes no network model calls, runs no inspection commands, and modifies no project files. It exercises the application's event and approval flow.
 
-## Claude engines
+## Engines and models
+
+Each engine has its own model selector. Claude engines accept CLI/SDK aliases and custom model IDs; listed aliases do not guarantee your account has access. Antigravity model IDs come from the installed `agy models` command and are account-dependent. A blank/default choice leaves model selection to the engine. Availability checks and model discovery are not proof that a paid request will succeed.
+
+### Local Antigravity CLI (ACP)
+
+Install and sign in to the official Antigravity `agy` CLI outside Agent Desk, then select the Antigravity engine. Agent Desk starts `agy acp` with inherited local CLI authentication; it does not request an app API key or attach to an arbitrary terminal. The official ACP permission requests appear as allow/deny cards. See [Antigravity setup and boundaries](docs/antigravity.md), including the limited scope of [Antigravity Terms §6](https://antigravity.google/terms): use of an unchanged harness through its external interface is not blanket approval under every Google policy.
 
 ### Local Claude CLI (default)
 
 Install the [official Claude Code CLI](https://code.claude.com/docs/en/setup), run `claude auth login` outside Agent Desk, then select **Local Claude Code CLI** in the composer. Rust launches the installed executable directly, with normal CLI configuration and authentication; it does not use `--bare` or read/copy login tokens. The CLI decides account access and billing. A claude.ai subscription does not by itself establish entitlement for third-party use.
 
-Only sessions created by this application are managed; it does not attach to arbitrary terminal sessions. Local mode uses manual permissions with noninteractive prompts: unresolved approvals are denied, not bypassed. GUI permission cards are available only in SDK mode. See [local CLI setup](docs/local-cli.md) for discovery, permissions, and Docker limitations. `GET /api/cli/status` reports executable availability through the authenticated local API, not proof of model access.
+Only sessions created by this application are managed; it does not attach to arbitrary terminal sessions. Local mode uses manual permissions with noninteractive prompts: unresolved approvals are denied, not bypassed. GUI permission cards are available for SDK callbacks and Antigravity ACP requests, not unresolved local Claude CLI prompts. See [local CLI setup](docs/local-cli.md) for discovery, permissions, and Docker limitations. `GET /api/cli/status` reports executable availability through the authenticated local API, not proof of model access.
 
 ### Claude API / SDK (optional)
 
@@ -112,6 +118,7 @@ Svelte / TypeScript UI
         │ authenticated loopback HTTP
 Rust / Tokio / Axum ─── SQLite
         ├── Installed Claude CLI ─── normal CLI config/auth + local tools
+        ├── Installed Antigravity CLI ─── official ACP + inherited CLI auth
         └── Optional Agent SDK bridge ─── local tools + provider API
 ```
 
@@ -131,6 +138,7 @@ Local database data includes prompts, tool requests, and outputs in plaintext. U
 | `AGENT_DESK_BRIDGE` | Source checkout's `bridge/src/index.mjs` | SDK bridge entry point |
 | `AGENT_DESK_NODE` | `node` | Packaged bridge runtime executable |
 | `AGENT_DESK_CLAUDE_BIN` | `~/.local/bin/claude`, then `PATH` | Absolute installed CLI executable override |
+| `AGENT_DESK_AGY_BIN` | `~/.local/bin/agy`, then `PATH` | Absolute installed Antigravity `agy` executable override |
 | `AGENT_DESK_BIND` | `127.0.0.1` | Explicit `0.0.0.0` is reserved for container networking |
 | `AGENT_DESK_CREDENTIAL_STORE` | `keyring` | Docker sets `environment` to disable persistent credential writes |
 | `ANTHROPIC_API_KEY` | Unset | Runtime environment fallback |
