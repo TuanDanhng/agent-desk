@@ -65,8 +65,14 @@ fn resume_for_mode(resume: Option<String>, saved: Option<&str>, requested: &str)
     }
 }
 
-pub async fn start(app: App, id: String, prompt: String, engine: String) -> Result<(), String> {
-    if !["demo", "claude", "cli"].contains(&engine.as_str()) {
+pub async fn start(
+    app: App,
+    id: String,
+    prompt: String,
+    engine: String,
+    model: Option<String>,
+) -> Result<(), String> {
+    if !["demo", "claude", "cli", "agy"].contains(&engine.as_str()) {
         return Err("Unknown engine".into());
     }
     let (project, path, mut resume, _) = app.store.context(id.clone()).await?;
@@ -86,6 +92,9 @@ pub async fn start(app: App, id: String, prompt: String, engine: String) -> Resu
     if engine == "cli" {
         crate::cli::available()?;
     }
+    if engine == "agy" {
+        crate::agy::available()?;
+    }
     let sid = id.clone();
     let mode: Option<String> = app
         .store
@@ -101,11 +110,12 @@ pub async fn start(app: App, id: String, prompt: String, engine: String) -> Resu
     let sid = id.clone();
     let mode = engine.clone();
     let saved_resume = resume.clone();
+    let saved_model = model.clone();
     app.store
         .run(move |c| {
             c.execute(
-                "UPDATE sessions SET engine_mode=?2,engine_session_id=?3 WHERE id=?1",
-                rusqlite::params![sid, mode, saved_resume],
+                "UPDATE sessions SET engine_mode=?2,engine_session_id=?3,model=?4 WHERE id=?1",
+                rusqlite::params![sid, mode, saved_resume, saved_model],
             )
             .map_err(err)?;
             Ok(())
@@ -130,9 +140,11 @@ pub async fn start(app: App, id: String, prompt: String, engine: String) -> Resu
         let result = if engine == "demo" {
             demo(&app, &id, receiver).await
         } else if engine == "cli" {
-            crate::cli::run(&app, &id, &path, &prompt, resume, receiver).await
+            crate::cli::run(&app, &id, &path, &prompt, resume, model, receiver).await
+        } else if engine == "agy" {
+            crate::agy::run(&app, &id, &path, &prompt, resume, model, receiver).await
         } else {
-            bridge(&app, &id, &path, &prompt, resume, receiver).await
+            bridge(&app, &id, &path, &prompt, resume, model, receiver).await
         };
         let sid = id.clone();
         let _=app.store.run(move|c| {
@@ -212,6 +224,7 @@ async fn bridge(
     path: &str,
     prompt: &str,
     resume: Option<String>,
+    model: Option<String>,
     mut rx: mpsc::Receiver<Value>,
 ) -> Result<bool, String> {
     let key = app
@@ -235,6 +248,9 @@ async fn bridge(
     let mut start = json!({"type":"start","cwd":path,"prompt":prompt});
     if let Some(resume) = resume {
         start["resume"] = json!(resume);
+    }
+    if let Some(model) = model {
+        start["model"] = json!(model);
     }
     input
         .write_all(format!("{start}\n").as_bytes())

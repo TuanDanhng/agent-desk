@@ -55,6 +55,25 @@ test('real SDK imports and CLI exits with stdin still open (no inference)', { ti
 const start = { type: 'start', prompt: 'test', cwd: process.cwd() };
 const result = { type: 'result', subtype: 'success', session_id: 'session-test' };
 
+for (const model of [undefined, 'opus', 'sonnet', 'haiku', 'custom-model-id', 'x'.repeat(128)]) test(`model option ${model ?? 'default'}`, async () => {
+  const init = { type: 'system', subtype: 'init', model: 'resolved-actual-model' };
+  const h = harness(async function* () { yield init; yield result; });
+  h.send({ ...start, ...(model === undefined ? {} : { model }) });
+  await h.finished;
+  if (model === undefined) assert.equal(Object.hasOwn(h.options, 'model'), false);
+  else assert.equal(h.options.model, model);
+  assert.deepEqual(h.events[0], { type: 'message', message: init });
+});
+
+for (const model of [null, false, 42, [], {}, '', '  ', 'bad\nmodel', 'bad\u001bmodel', 'bad\u0085model', 'x'.repeat(129), 'é'.repeat(65)]) test(`reject invalid model ${JSON.stringify(model)}`, async () => {
+  let queried = false;
+  const h = harness(async function* () { queried = true; });
+  h.send({ ...start, model });
+  await h.finished;
+  assert.equal(queried, false);
+  assert.match(h.events.at(-1).message, /^model must be/);
+});
+
 for (const allow of [true, false]) test(`permission waits and resolves allow=${allow}`, async () => {
   let decision;
   const h = harness(async function* ({ options, prompt }) {

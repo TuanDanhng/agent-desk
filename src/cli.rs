@@ -180,7 +180,7 @@ pub async fn status() -> Status {
     }
 }
 
-fn command(binary: &Path, path: &str, resume: Option<&str>) -> Command {
+fn command(binary: &Path, path: &str, resume: Option<&str>, model: Option<&str>) -> Command {
     let mut cmd = Command::new(binary);
     cmd.args([
         "-p",
@@ -197,6 +197,9 @@ fn command(binary: &Path, path: &str, resume: Option<&str>) -> Command {
     ]);
     if let Some(sid) = resume {
         cmd.arg("--resume").arg(sid);
+    }
+    if let Some(model) = model {
+        cmd.arg("--model").arg(model);
     }
     cmd.current_dir(path)
         .stdin(Stdio::piped())
@@ -237,6 +240,14 @@ struct Stream {
 impl Stream {
     fn event(&mut self, m: &Value) -> Vec<(&'static str, Value)> {
         let mut events = Vec::new();
+        if m["type"] == "system"
+            && m["subtype"] == "init"
+            && let Some(model) = m["model"].as_str().filter(|s| {
+                !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+            })
+        {
+            events.push(("system", json!({"text":format!("Model: {model}")})));
+        }
         if m["type"] == "stream_event"
             && m["event"]["type"] == "content_block_delta"
             && m["event"]["delta"]["type"] == "text_delta"
@@ -320,10 +331,11 @@ pub async fn run(
     path: &str,
     prompt: &str,
     resume: Option<String>,
+    model: Option<String>,
     rx: mpsc::Receiver<Value>,
 ) -> Result<bool, String> {
     let binary = available()?;
-    run_binary(app, id, path, prompt, resume, rx, &binary).await
+    run_binary(app, id, path, prompt, (resume, model), rx, &binary).await
 }
 
 async fn run_binary(
@@ -331,11 +343,11 @@ async fn run_binary(
     id: &str,
     path: &str,
     prompt: &str,
-    resume: Option<String>,
+    (resume, model): (Option<String>, Option<String>),
     mut rx: mpsc::Receiver<Value>,
     binary: &Path,
 ) -> Result<bool, String> {
-    let mut child = command(binary, path, resume.as_deref())
+    let mut child = command(binary, path, resume.as_deref(), model.as_deref())
         .spawn()
         .map_err(|_| "Could not start Claude CLI")?;
     let mut input = child.stdin.take().ok_or("CLI stdin unavailable")?;
@@ -433,6 +445,27 @@ mod tests {
         assert!(s.complete);
         assert_eq!(s.failure.as_deref(), Some("failed"));
     }
+    #[test]
+    fn init_reports_only_safe_actual_model() {
+        let mut s = Stream::default();
+        assert_eq!(
+            s.event(&json!({"type":"system","subtype":"init","model":"claude-custom"})),
+            vec![("system", json!({"text":"Model: claude-custom"}))]
+        );
+        for model in [
+            json!(null),
+            json!(42),
+            json!(""),
+            json!(" \t"),
+            json!("bad\u{1b}[0m"),
+            json!("x".repeat(129)),
+        ] {
+            assert!(
+                s.event(&json!({"type":"system","subtype":"init","model":model}))
+                    .is_empty()
+            );
+        }
+    }
     #[cfg(unix)]
     fn fake(body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -450,7 +483,9 @@ mod tests {
         let file = fake(
             "for arg do [ \"$arg\" != 'private prompt 世界' ] || exit 4; done\n[ \"$(cat)\" = 'private prompt 世界' ] || exit 5\nprintf '\\342'\nprintf '\\230\\203\\n'",
         );
-        let mut child = command(&file, "/tmp", Some("session-id")).spawn().unwrap();
+        let mut child = command(&file, "/tmp", Some("session-id"), None)
+            .spawn()
+            .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         stdin
             .write_all("private prompt 世界".as_bytes())
@@ -460,6 +495,41 @@ mod tests {
         let out = child.wait_with_output().await.unwrap();
         assert!(out.status.success());
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "☃\n");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_cli_model_is_separate_argv_and_default_omits_flag() {
+        let file = fake(
+            r#"found=0
+for arg do
+  [ "$arg" != 'private prompt 世界' ] || exit 4
+  if [ "$found" = 1 ]; then
+    [ "$arg" = 'custom model;not-a-shell' ] || exit 5
+    found=2
+  elif [ "$arg" = '--model' ]; then found=1; fi
+done
+[ "$found" = 2 ] || exit 6
+[ "$(cat)" = 'private prompt 世界' ] || exit 7
+"#,
+        );
+        let mut child = command(&file, "/tmp", None, Some("custom model;not-a-shell"))
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all("private prompt 世界".as_bytes())
+            .await
+            .unwrap();
+        assert!(child.wait().await.unwrap().success());
+        assert!(
+            !command(&file, "/tmp", None, None)
+                .as_std()
+                .get_args()
+                .any(|arg| arg == "--model")
+        );
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
     #[cfg(unix)]
@@ -486,7 +556,7 @@ printf '%s\n' '{"type":"result","is_error":true,"errors":["fake failure"]}'
         let task = app.store.task(p.id, "test".into()).await.unwrap();
         let id = task["session"]["id"].as_str().unwrap();
         let (_tx, rx) = mpsc::channel(2);
-        let result = run_binary(&app, id, "/tmp", "test", None, rx, &file).await;
+        let result = run_binary(&app, id, "/tmp", "test", (None, None), rx, &file).await;
         assert_eq!(result.unwrap_err(), "fake failure");
         let events = app.store.events(id.into(), 0).await.unwrap();
         assert!(
@@ -509,7 +579,7 @@ printf '%s\n' '{"type":"result","is_error":true,"errors":["fake failure"]}'
             "#!/bin/sh\ntrap 'exit 0' INT\nprintf 'ready\\n'\nwhile :; do :; done\n",
         )
         .unwrap();
-        let mut child = command(&file, "/tmp", None).spawn().unwrap();
+        let mut child = command(&file, "/tmp", None, None).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)

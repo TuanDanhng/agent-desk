@@ -1,3 +1,4 @@
+mod agy;
 mod cli;
 mod engine;
 mod settings;
@@ -76,6 +77,8 @@ fn router(app: App, ui: PathBuf) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/cli/status", get(cli_status))
+        .route("/agy/status", get(agy_status))
+        .route("/models", get(models))
         .route("/state", get(state))
         .route("/settings", get(get_settings).put(save_settings))
         .route("/settings/migrate", post(migrate_settings))
@@ -99,6 +102,28 @@ fn router(app: App, ui: PathBuf) -> Router {
 }
 async fn cli_status() -> Json<cli::Status> {
     Json(cli::status().await)
+}
+
+async fn agy_status() -> Json<Value> {
+    Json(agy::status().await)
+}
+#[derive(Deserialize)]
+struct ModelsQuery {
+    engine: String,
+}
+async fn models(Query(query): Query<ModelsQuery>) -> Result<Json<Value>> {
+    match query.engine.as_str() {
+        "agy" => match agy::models().await {
+            Ok(models) => Ok(Json(json!({"models":models,"source":"cli","error":null}))),
+            Err(_) => Ok(Json(
+                json!({"models":[],"source":"cli","error":"Could not list Antigravity models. Verify agy installation and sign-in outside the app."}),
+            )),
+        },
+        "cli" | "claude" => Ok(Json(
+            json!({"models":[{"id":"opus","name":"Opus (alias)"},{"id":"sonnet","name":"Sonnet (alias)"},{"id":"haiku","name":"Haiku (alias)"}],"source":"aliases","error":null}),
+        )),
+        _ => Err("Unknown engine for model discovery".to_string().into()),
+    }
 }
 
 async fn health(State(a): State<App>) -> Json<Value> {
@@ -224,6 +249,8 @@ async fn events(
 struct SendInput {
     prompt: String,
     engine: String,
+    #[serde(default)]
+    model: Option<String>,
 }
 async fn send(
     State(a): State<App>,
@@ -233,10 +260,19 @@ async fn send(
     if p.prompt.trim().is_empty() || p.prompt.len() > 100_000 {
         return Err("Prompt must contain 1–100000 bytes".to_string().into());
     }
-    if !["demo", "claude", "cli"].contains(&p.engine.as_str()) {
+    if !["demo", "claude", "cli", "agy"].contains(&p.engine.as_str()) {
         return Err("Unknown engine".to_string().into());
     }
-    engine::start(a, id, p.prompt, p.engine).await?;
+    if let Some(model) = &p.model
+        && (model.trim().is_empty() || model.len() > 128 || model.chars().any(char::is_control))
+    {
+        return Err(
+            "Model id must contain 1–128 bytes without control characters"
+                .to_string()
+                .into(),
+        );
+    }
+    engine::start(a, id, p.prompt, p.engine, p.model).await?;
     Ok(Json(json!({"ok":true})))
 }
 async fn control(a: App, id: String, message: Value) -> Result<Json<Value>> {

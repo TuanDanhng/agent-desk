@@ -67,7 +67,7 @@ class LocalCliTest(unittest.TestCase):
                 created=api('tasks','POST',{'project_id':project['id'],'title':'CLI without API setup'})
                 sid=created['session']['id']
                 for index in range(2):
-                    api(f'sessions/{sid}/send','POST',{'prompt':f'Kiểm tra lần {index}', 'engine':'cli'})
+                    api(f'sessions/{sid}/send','POST',{'prompt':f'Kiểm tra lần {index}', 'engine':'cli', **({'model':'sonnet'} if index else {})})
                     deadline=time.monotonic()+15
                     while True:
                         events=api(f'sessions/{sid}/events')
@@ -81,6 +81,11 @@ class LocalCliTest(unittest.TestCase):
                 records=[json.loads(line) for line in calls.read_text().splitlines()]
                 self.assertEqual(len(records),2)
                 self.assertNotIn('--resume',records[0]['args'])
+                self.assertNotIn('--model',records[0]['args'])
+                self.assertIn('--model',records[1]['args'])
+                self.assertEqual(records[1]['args'][records[1]['args'].index('--model')+1],'sonnet')
+                self.assertEqual(api('state')['sessions'][0]['model'],'sonnet')
+                self.assertEqual(api('state')['sessions'][0]['engine_mode'],'cli')
                 self.assertIn('--resume',records[1]['args'])
                 self.assertIn('11111111-1111-4111-8111-111111111111',records[1]['args'])
                 self.assertFalse((root/'data/api-key').exists())
