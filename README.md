@@ -8,6 +8,13 @@ A local-first workspace for coding-agent tasks, conversations, approvals, and Gi
 
 ![Agent Desk workspace in deterministic demo mode](docs/workspace.png)
 
+<details>
+<summary>Ubuntu desktop: first-run engine setup</summary>
+
+![Installed Ubuntu app with local engine settings](docs/ubuntu-desktop.png)
+
+</details>
+
 ## What works
 
 - Projects and tasks with persistent SQLite sessions and per-session drafts.
