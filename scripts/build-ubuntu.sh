@@ -30,7 +30,9 @@ readelf -h "$NODE" | grep -q 'Advanced Micro Devices X86-64' || { printf 'Node m
 "$NODE" -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)'
 install -m755 "$NODE" "$LIB/node"
 "$LIB/node" --version > "$STAGE/usr/share/doc/agent-desk/node-version"
-"$LIB/node" --license > "$STAGE/usr/share/doc/agent-desk/node-license"
+NODE_LICENSE=$(dirname -- "$(dirname -- "$NODE")")/LICENSE
+[[ -f $NODE_LICENSE ]] || { printf 'Node distribution LICENSE missing next to bin directory\n' >&2; exit 1; }
+install -m644 "$NODE_LICENSE" "$STAGE/usr/share/doc/agent-desk/node-license"
 
 npm --prefix "$ROOT/ui" ci
 npm --prefix "$ROOT/ui" run check
