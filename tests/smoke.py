@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import signal
 import subprocess
 import tempfile
 import threading
@@ -48,10 +49,15 @@ class WorkspaceSmokeTest(unittest.TestCase):
                     threading.Event().wait(0.05)
                 self.fail("Timed out waiting for workspace state")
 
-            def shutdown():
+            def shutdown(timeout=10):
                 if process and process.poll() is None:
-                    process.terminate()
-                    process.wait(timeout=10)
+                    process.send_signal(signal.SIGINT)
+                    try:
+                        self.assertEqual(process.wait(timeout=timeout), 0)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                        self.fail(f"Server did not shut down within {timeout}s")
                 if process:
                     process.stdout.close()
                     process.stderr.close()
@@ -82,7 +88,7 @@ class WorkspaceSmokeTest(unittest.TestCase):
                 self.assertEqual(api("/state")["tasks"][0]["status"], "review")
                 api(f"/sessions/{sid}/draft", "PUT", {"draft": "Giữ bản nháp"})
                 api(f"/sessions/{sid}/review")
-                shutdown()
+                shutdown(timeout=2)
                 log_text = "".join(p.read_text() for p in Path(data, "logs").glob("*.jsonl*"))
                 self.assertIn("http_request", log_text)
                 self.assertNotIn("synthetic-key-do-not-log", log_text)
@@ -93,6 +99,15 @@ class WorkspaceSmokeTest(unittest.TestCase):
                 api(f"/sessions/{sid}/send", "POST", {"prompt": "Stop me", "engine": "demo"})
                 api(f"/sessions/{sid}/stop", "POST", {})
                 wait_for(lambda: api("/state")["sessions"][0]["status"] == "interrupted")
+                cursor = api(f"/sessions/{sid}/events")[-1]["id"]
+                api(f"/sessions/{sid}/send", "POST", {"prompt": "Stop on exit", "engine": "demo"})
+                wait_for(lambda: api("/state")["sessions"][0]["status"] == "waiting_approval")
+                shutdown(timeout=2)
+                start()
+                self.assertEqual(api("/state")["sessions"][0]["status"], "interrupted")
+                events = api(f"/sessions/{sid}/events?after={cursor}")
+                self.assertTrue(any(e["kind"] == "approval_resolved" and
+                                    e["payload"].get("reason") == "run_ended" for e in events))
             finally:
                 shutdown()
 

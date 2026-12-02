@@ -469,7 +469,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("ui/dist"));
     axum::serve(listener, router(app.clone(), ui))
-        .with_graceful_shutdown(async move {
+        .with_graceful_shutdown(async {
             #[cfg(unix)]
             {
                 let mut terminate =
@@ -481,13 +481,26 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             {
                 let _ = tokio::signal::ctrl_c().await;
             }
-            tracing::info!(event = "shutdown", "Stopping active sessions");
-            for run in app.runs.lock().await.values() {
-                let _ = run.sender.try_send(json!({"type":"interrupt"}));
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         })
         .await?;
+    tracing::info!(event = "shutdown", "Stopping active sessions");
+    for run in app.runs.lock().await.values() {
+        let _ = run.sender.try_send(json!({"type":"interrupt"}));
+    }
+    // ponytail: poll during shutdown only; no completion channel needed for this bounded wait.
+    if tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !app.runs.lock().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            event = "shutdown_timeout",
+            "Some sessions did not finish before shutdown"
+        );
+    }
     Ok(())
 }
 
