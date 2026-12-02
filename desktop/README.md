@@ -1,4 +1,9 @@
-# Optional desktop development shell
+# Agent Desk desktop shell
+
+For the installable Ubuntu 24.04 amd64 `.deb`, build/release instructions and
+verification status, see [docs/ubuntu.md](../docs/ubuntu.md). End users do not
+need npm or a source checkout. The remainder documents the shell's development
+and security contract.
 
 This is a standalone Tauri 2 Rust crate, not part of the backend build. It embeds
 **the existing localhost web UI**, not an IPC-native frontend. No UI assets are
@@ -57,8 +62,10 @@ passed to the child. There is no port probing or fallback to an existing server.
 The backend must fail on a bind conflict, not announce another server's URL.
 
 Startup is limited to 20 seconds, 256 stdout lines and 4096 bytes per line.
-The shell kills and waits for its direct backend child on startup failure or
-normal Tauri exit. It is not a process-tree supervisor; forced termination,
+On Unix, the shell sends SIGINT to its direct backend child and waits up to ten
+seconds for graceful shutdown before killing and reaping it, on startup failure
+or normal Tauri exit. Other platforms still kill and reap the direct child.
+It is not a process-tree supervisor; forced termination,
 SIGKILL, OS crashes and backend-spawned descendants are not covered. Backend
 stdout is consumed privately (and drained after startup), stderr is discarded,
 and shell errors are generic: the token/URL is never deliberately printed to the
@@ -95,14 +102,16 @@ In the implementation environment, `cargo fmt` succeeded. `cargo check` stopped
 in `glib-sys` because `pkg-config` could not find `glib-2.0 >= 2.70`; independent
 checks also could not find `gtk+-3.0` or `webkit2gtk-4.1`. Thus the complete Tauri
 crate, its integrated tests and a real webview launch could **not** be verified
-here. Install the development libraries above and rerun these commands before
-relying on the shell. Tauri v2 API signatures and context generation behavior
-were checked against upstream docs and downloaded crate sources.
+on the host. A subsequent isolated Ubuntu 24.04 container build installed the
+native dependencies, compiled the complete Tauri crate, passed both unit tests,
+and built/installed a `.deb`; see docs/ubuntu.md for the package verification
+scope. Tauri v2 API signatures and context generation behavior were checked
+against upstream docs and downloaded crate sources.
 
-Installer bundling is deliberately disabled (`bundle.active = false`). There is
-no configured packaged sidecar: this development shell explicitly spawns an
-environment-selected or sibling executable. Installer resource placement,
-platform signing, sidecar target triples, and process lifecycle in a packaged app
-remain unimplemented/unverified. **No working bundle is claimed.** The build script
-supplies only a generated transparent icon in Cargo build output because Tauri
-context generation requires one; there is no icon asset boilerplate.
+Tauri's own installer bundling remains disabled (`bundle.active = false`).
+`scripts/build-ubuntu.sh` creates the Debian package directly, including a launcher
+that selects the installed sibling backend and absolute resource paths. This is
+not a Tauri sidecar bundle and does not add webview shell permissions. The package
+installs `assets/logo.svg` into the system icon theme. The Rust build script still
+supplies a transparent window-icon fallback because Tauri context generation
+requires a raster icon; this does not replace the installed menu icon.

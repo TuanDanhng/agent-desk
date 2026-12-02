@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Agent Desk
+Comment=Local task and session workspace for coding agents
+Exec=agent-desk
+TryExec=agent-desk
+Icon=agent-desk
+Terminal=false
+Categories=Development;
+StartupWMClass=dev.agentdesk.desktop

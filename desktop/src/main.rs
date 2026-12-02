@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{WebviewUrl, WebviewWindowBuilder, webview::NewWindowResponse};
 
@@ -19,6 +19,22 @@ const MAX_STARTUP_LINES: usize = 256;
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            // The child is still owned (and unreaped), so its PID cannot be reused.
+            // SIGINT invokes the backend's graceful shutdown and log flush path.
+            unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGINT) };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if matches!(self.0.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -168,6 +184,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_interrupts_and_reaps_child() {
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "trap 'printf flushed; exit 0' INT; printf 'ready\\n'; while :; do sleep 0.1; done",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut server = Server(child);
+        let mut output = BufReader::new(server.0.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        let start = Instant::now();
+        drop(server);
+        let mut remaining = String::new();
+        output.read_to_string(&mut remaining).unwrap();
+        assert_eq!(remaining, "flushed");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn only_accepts_exact_local_announcement() {

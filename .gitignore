@@ -1,4 +1,5 @@
 /target/
+/dist/
 /desktop/target/
 /node_modules/
 /ui/node_modules/

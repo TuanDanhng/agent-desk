@@ -1,8 +1,10 @@
+<p align="center"><img src="assets/logo.svg" width="96" alt="Agent Desk logo"></p>
+
 # Agent Desk
 
 A local-first workspace for coding-agent tasks, conversations, approvals, and Git review.
 
-**Status: early alpha.** The Rust backend and browser workflow are tested in deterministic demo mode. The Claude bridge has offline lifecycle tests; authenticated model execution is not yet end-to-end verified. The optional Tauri shell is experimental and has not been built on this machine because Linux desktop development libraries are missing.
+**Status: early alpha.** The Rust backend, browser workflow, and Docker lifecycle have been tested. Ubuntu 24.04 amd64 packages bundle the desktop, backend, frontend, and engine runtime. Release assets are published only after package checks; see release notes for the exact verification scope. The Claude bridge has offline lifecycle tests, but authenticated model execution is not yet end-to-end verified.
 
 ![Agent Desk workspace in deterministic demo mode](docs/workspace.png)
 
@@ -16,7 +18,18 @@ A local-first workspace for coding-agent tasks, conversations, approvals, and Gi
 - Restart recovery: interrupted sessions are not silently replayed.
 - One active run per project to prevent concurrent agents editing the same working tree.
 
-## Quick start
+## Install and use
+
+End users do not need npm, Rust, or a source build.
+
+- **Ubuntu 24.04 amd64 desktop:** download the `.deb` from [Releases](https://github.com/TuanDanhng/agent-desk/releases), install it, and launch **Agent Desk** from Applications. See [Ubuntu installation](docs/ubuntu.md). A package is available only after its release build and installation checks pass.
+- **Docker:** use the container distribution with a persistent data volume and an explicitly mounted project folder. See [Docker guide](docs/docker.md). Tools run inside the container, not directly on the host.
+
+Open **Settings** to configure a provider API key. It is stored locally with Unix mode `0600`, not encrypted or in a keyring. No key is sent back to the browser. Model requests are billed by the provider. Demo remains available for checking the interface without model calls.
+
+Application logs rotate daily, retain seven files, and omit credentials, prompts, and tool payloads. See [logging and troubleshooting](docs/logging.md).
+
+## Build from source (developers)
 
 Requires Rust 1.93+, Node.js 22+, npm, and Git. No model key is needed for demo mode.
 
@@ -43,7 +56,7 @@ export ANTHROPIC_API_KEY='your-api-key'
 cargo run --locked
 ```
 
-Select **Claude** in the composer. API usage is billed by the provider. Keep credentials outside the repository; no API keys are collected through the UI. Subscription login reuse is not provided.
+Select **Claude** in the composer after configuring a key in Settings or through the environment. API usage is billed by the provider. Keep credentials outside the repository. Subscription login reuse is not provided.
 
 The bridge uses the official Claude Agent SDK in a small Node.js process. Rust owns storage, task state, process supervision, and the local HTTP API. The bridge uses documented SDK permissions and resume support, not terminal scraping. See [bridge/README.md](bridge/README.md).
 
@@ -51,7 +64,7 @@ Only sessions created by this application are managed. It does not attach to arb
 
 ## Desktop shell
 
-See [desktop/README.md](desktop/README.md) for Tauri prerequisites and development commands. The shell currently loads the same authenticated loopback UI; it is not an IPC-only implementation and is not yet a distributable installer. The browser mode is the verified launch path.
+See [Ubuntu installation](docs/ubuntu.md) for the packaged app and [desktop/README.md](desktop/README.md) for Tauri development. The shell loads the authenticated loopback UI; it is not an IPC-only implementation. The package includes its backend, UI, bridge, and Node runtime.
 
 ## Checks
 
@@ -87,7 +100,7 @@ Rust / Tokio / Axum ─── SQLite
 Official Agent SDK bridge ─── local tools + provider API
 ```
 
-The server binds only to `127.0.0.1`; it is not intended for remote access. A per-launch bearer token protects API routes. HTTP responses include a restrictive content-security policy; conversation HTML is not executed. The optional desktop shell grants no custom IPC commands.
+The server defaults to `127.0.0.1`; Docker explicitly binds inside its container and publishes only to host loopback. It is not intended for remote access. A per-launch bearer token protects API routes. HTTP responses include a restrictive content-security policy; conversation HTML is not executed. The optional desktop shell grants no custom IPC commands.
 
 Git review is repository-wide, not attribution: existing edits can appear in the diff. Tool output is displayed as evidence, not inferred as a passing test. Git output is bounded at 150 KB; oversized bridge events are rejected. Event requests are paginated, but the UI currently retains loaded history in memory; very long conversations are not virtualized yet.
 
@@ -101,9 +114,11 @@ Local database data includes prompts, tool requests, and outputs in plaintext. U
 | `AGENT_DESK_PORT` | `4317` | Loopback server port; `0` selects a free port in browser mode |
 | `AGENT_DESK_UI` | Source checkout's `ui/dist` | Built frontend directory |
 | `AGENT_DESK_BRIDGE` | Source checkout's `bridge/src/index.mjs` | SDK bridge entry point |
-| `ANTHROPIC_API_KEY` | Unset | Enables live engine when bridge dependencies are installed |
+| `AGENT_DESK_NODE` | `node` | Packaged bridge runtime executable |
+| `AGENT_DESK_BIND` | `127.0.0.1` | Explicit `0.0.0.0` is reserved for container networking |
+| `ANTHROPIC_API_KEY` | Unset | Environment fallback when no key is saved in Settings |
 
-The binary defaults to paths in its build checkout. Set the UI/bridge paths explicitly when moving it; packaging these resources is future work.
+Developer binaries default to paths in their build checkout. The Ubuntu package and Docker image configure installed resource paths automatically.
 
 ## Next milestones
 

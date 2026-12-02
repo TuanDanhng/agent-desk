@@ -1,0 +1,62 @@
+# Ubuntu desktop
+
+The first supported package target is **Ubuntu 24.04 LTS, amd64 (x86-64)** with a graphical desktop. Other Ubuntu versions and architectures are not yet supported. Agent Desk remains a Tauri application using the system WebKitGTK webview.
+
+## Install a release
+
+Download `agent-desk_VERSION_amd64.deb` and its matching `.deb.sha256` from this repository's GitHub Releases. In the download directory:
+
+```sh
+sha256sum --check agent-desk_VERSION_amd64.deb.sha256
+sudo apt install ./agent-desk_VERSION_amd64.deb
+```
+
+Replace `VERSION` with the downloaded version. Use `apt install`, not just `dpkg -i`, so Ubuntu installs required GTK/WebKit and other shared libraries. SHA-256 detects a damaged download; it is not a separate package signature or proof of publisher identity.
+
+Open **Agent Desk** from the applications menu, or run `agent-desk`. No npm commands, separately installed Node, source checkout, or terminal API-key export are required. On first launch, use the application's API-key setting to configure the engine. The application stores that key privately in its local data directory; do not include that directory in bug reports. Without a key, the workspace can still open but engine runs are unavailable. API usage requires your own credentials and may incur provider charges.
+
+The backend binds only to `127.0.0.1:4317`. Quit another Agent Desk instance if the port is occupied. An intentional alternative can be launched with `AGENT_DESK_PORT=4318 agent-desk`. Closing the last window stops the application's backend, first sending SIGINT and waiting up to ten seconds for shutdown/log flushing before a forced kill. Forced OS termination and process-tree supervision are not guaranteed.
+
+### Updates and removal
+
+Install a newer downloaded `.deb` with the same `sudo apt install ./...deb` command. Remove the application with:
+
+```sh
+sudo apt remove agent-desk
+```
+
+Removal preserves workspace data and credentials under `${XDG_DATA_HOME:-$HOME/.local/share}/agent-desk` (or an explicitly configured `AGENT_DESK_DATA`). Delete that directory yourself only if you want to permanently erase local state and credentials.
+
+## What the package contains
+
+- `/usr/bin/agent-desk`: the menu/terminal launcher.
+- `/usr/lib/agent-desk/agent-desk-desktop`: the Tauri shell.
+- `/usr/lib/agent-desk/agent-desk`: the Rust backend.
+- `/usr/lib/agent-desk/ui`: production, prebuilt web UI.
+- `/usr/lib/agent-desk/bridge`: bridge source, lockfile and production dependencies, including the Linux SDK executable.
+- `/usr/lib/agent-desk/node`: the actual Node executable copied from the build environment, not a version-manager wrapper or symlink.
+- `/usr/share/applications/agent-desk.desktop` and `/usr/share/icons/hicolor/scalable/apps/agent-desk.svg`: desktop integration.
+
+The launcher sets `AGENT_DESK_SERVER_BINARY`, `AGENT_DESK_UI`, `AGENT_DESK_BRIDGE`, and `AGENT_DESK_NODE` to absolute installed paths, and prepends the private runtime directory to `PATH`. Launching from a menu or unrelated working directory therefore works without a developer shell environment. The private Node does not replace `/usr/bin/node`. Distro shared libraries are **not** bundled: `dpkg-shlibdeps` computes Ubuntu package dependencies for all executable ELF payloads, including Node and SDK executables.
+
+## Build from source
+
+Build natively on Ubuntu 24.04 amd64, with Rust and Node 22+ available. These are **builder** requirements, not end-user setup instructions. Native dependencies can be installed by a machine administrator:
+
+```sh
+sudo apt update
+sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf dpkg-dev desktop-file-utils ca-certificates git
+bash scripts/build-ubuntu.sh
+```
+
+The script does not invoke sudo. It installs locked UI dependencies, builds/checks/tests the UI, installs locked production bridge dependencies into a temporary staging directory, builds the backend and tests/builds the Tauri crate with Cargo lockfiles, and constructs a real Debian package with root-owned files. It then extracts the package into a clean temporary directory, imports the SDK using the bundled Node, starts the packaged backend away from the checkout, verifies UI serving and authenticated health, and tests graceful shutdown. Only after successful verification does it write the `.sha256` file. Output defaults to `dist/`; override the output directory with `AGENT_DESK_PACKAGE_DIR` or the Debian version with `AGENT_DESK_VERSION`.
+
+The builder's Node must be a real amd64 ELF executable. CI pins Node **22.16.0** via `actions/setup-node` and uses Ubuntu 24.04; it does not fetch a floating Node tarball inside the package script. Local builders choose their own Node, so use the same CI version when reproducing a release. Node version information is included in `/usr/share/doc/agent-desk/node-version`.
+
+## Release pipeline and verification status
+
+`.github/workflows/release.yml` runs on `v*` tags and can be manually dispatched to validate a package without publishing. Release tags must equal `v` plus the backend Cargo version. The Ubuntu build job has read-only repository permissions. It builds and verifies the `.deb`, installs it with apt, opens the installed Tauri window under Xvfb/Openbox without terminal credentials, closes it through the window manager, checks that the backend was reaped, and uninstalls the package. Only a successful build/install/smoke job unlocks the separate release job with `contents: write`; that job checks SHA-256 before uploading the `.deb` and checksum to a GitHub release. It publishes no Docker or tar distributions.
+
+The host development environment lacks GLib/GTK/WebKit development metadata, so host compilation stops at `glib-sys`. An isolated Ubuntu 24.04 container with native dependencies successfully compiled the Tauri crate, passed its two unit tests (including graceful child shutdown), built a real `.deb`, verified packaged Node/SDK import, UI serving, authenticated health and graceful backend shutdown, and installed the package with apt. No host sudo installation was performed. Installed-window lifecycle and final CI release validation are separate gates; no release is created by editing these files. Paid engine execution is not part of package smoke verification.
+
+For the localhost token contract and webview security boundary, see [desktop/README.md](../desktop/README.md). This shell has no custom shell/API privileges, Tauri invoke commands, or filesystem permissions exposed to the web UI.

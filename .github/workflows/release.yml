@@ -1,0 +1,73 @@
+name: Ubuntu release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            bridge/package-lock.json
+      - name: Install native build and package dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf dpkg-dev desktop-file-utils ca-certificates git
+      - name: Match release tag to product version
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 -I -c 'import os,tomllib; version=tomllib.load(open("Cargo.toml","rb"))["package"]["version"]; assert os.environ["TAG"] == "v" + version, "Tag must match Cargo.toml version"'
+      - name: Build and verify Ubuntu package
+        run: bash scripts/build-ubuntu.sh
+      - name: Verify install, desktop launch and uninstall on Ubuntu
+        run: |
+          sudo apt-get install -y xvfb openbox wmctrl ./dist/agent-desk_*_amd64.deb
+          desktop-file-validate /usr/share/applications/agent-desk.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/agent-desk.svg
+          # A real WebKit window, with no terminal credentials or Node on PATH.
+          xvfb-run -a python3 -I desktop/smoke-installed.py
+          sudo apt-get remove -y agent-desk
+          test ! -e /usr/bin/agent-desk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-24.04-amd64
+          path: |
+            dist/*.deb
+            dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: ubuntu
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-24.04-amd64
+          path: dist
+      - name: Verify checksums and publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum --check ./*.sha256)
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "Agent Desk $TAG" --notes 'Ubuntu 24.04 amd64 desktop package. Download the .deb and its SHA-256 file; see docs/ubuntu.md for installation.' dist/*.deb dist/*.sha256
+          fi
+          gh release upload "$TAG" dist/*.deb dist/*.sha256 --clobber

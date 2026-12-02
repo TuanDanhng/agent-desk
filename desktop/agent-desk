@@ -1,0 +1,8 @@
+#!/bin/sh
+# All product resources are installed together; never depend on the launch cwd.
+export AGENT_DESK_SERVER_BINARY=/usr/lib/agent-desk/agent-desk
+export AGENT_DESK_UI=/usr/lib/agent-desk/ui
+export AGENT_DESK_BRIDGE=/usr/lib/agent-desk/bridge/src/index.mjs
+export AGENT_DESK_NODE=/usr/lib/agent-desk/node
+export PATH="/usr/lib/agent-desk:$PATH"
+exec /usr/lib/agent-desk/agent-desk-desktop "$@"

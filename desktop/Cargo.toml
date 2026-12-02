@@ -3,7 +3,7 @@ name = "agent-desk-desktop"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Optional local-webview development shell for agent-desk"
+description = "Agent Desk desktop application"
 
 [workspace]
 
@@ -12,3 +12,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
