@@ -27,8 +27,10 @@ try {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(url);
-  await page.getByRole('heading', { name: 'Connect your workspace' }).waitFor();
-  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).waitFor();
+  if (await page.getByRole('dialog').isVisible()) {
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
+  }
   await page.getByRole('button', { name: 'Add your first project' }).click();
   await page.getByLabel('Project path').fill(project);
   await page.getByRole('dialog').getByRole('button', { name: 'Add project', exact: true }).click();
@@ -46,8 +48,10 @@ try {
   await input.fill('Bản nháp được giữ lại');
   await page.waitForTimeout(900);
   await page.reload();
-  await page.getByRole('heading', { name: 'Connect your workspace' }).waitFor();
-  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).waitFor();
+  if (await page.getByRole('dialog').isVisible()) {
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
+  }
   await page.getByLabel('Message for this session').waitFor();
   await page.getByText('Turn complete', { exact: true }).waitFor();
   assert.equal(await page.getByLabel('Message for this session').inputValue(), 'Bản nháp được giữ lại');

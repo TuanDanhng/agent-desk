@@ -1,3 +1,4 @@
+mod cli;
 mod engine;
 mod settings;
 mod store;
@@ -74,6 +75,7 @@ async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
 fn router(app: App, ui: PathBuf) -> Router {
     let api = Router::new()
         .route("/health", get(health))
+        .route("/cli/status", get(cli_status))
         .route("/state", get(state))
         .route("/settings", get(get_settings).put(save_settings))
         .route("/settings/migrate", post(migrate_settings))
@@ -95,6 +97,10 @@ fn router(app: App, ui: PathBuf) -> Router {
         .layer(SetResponseHeaderLayer::if_not_present(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer")))
         .with_state(app)
 }
+async fn cli_status() -> Json<cli::Status> {
+    Json(cli::status().await)
+}
+
 async fn health(State(a): State<App>) -> Json<Value> {
     Json(
         json!({"version":env!("CARGO_PKG_VERSION"),"engine_available":a.settings.key().is_some() && settings::Settings::bridge_installed(&a.bridge_path)}),
@@ -227,7 +233,7 @@ async fn send(
     if p.prompt.trim().is_empty() || p.prompt.len() > 100_000 {
         return Err("Prompt must contain 1–100000 bytes".to_string().into());
     }
-    if !["demo", "claude"].contains(&p.engine.as_str()) {
+    if !["demo", "claude", "cli"].contains(&p.engine.as_str()) {
         return Err("Unknown engine".to_string().into());
     }
     engine::start(a, id, p.prompt, p.engine).await?;

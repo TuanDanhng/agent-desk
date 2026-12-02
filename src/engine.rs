@@ -57,8 +57,19 @@ pub async fn git(path: &str, args: &[&str]) -> String {
     }
 }
 
+fn resume_for_mode(resume: Option<String>, saved: Option<&str>, requested: &str) -> Option<String> {
+    if saved.unwrap_or("claude") == requested {
+        resume
+    } else {
+        None
+    }
+}
+
 pub async fn start(app: App, id: String, prompt: String, engine: String) -> Result<(), String> {
-    let (project, path, resume, _) = app.store.context(id.clone()).await?;
+    if !["demo", "claude", "cli"].contains(&engine.as_str()) {
+        return Err("Unknown engine".into());
+    }
+    let (project, path, mut resume, _) = app.store.context(id.clone()).await?;
     let mut runs = app.runs.lock().await;
     if runs.values().any(|r| r.project_id == project) {
         return Err("A session is already running in this project".into());
@@ -72,6 +83,34 @@ pub async fn start(app: App, id: String, prompt: String, engine: String) -> Resu
                 .into(),
         );
     }
+    if engine == "cli" {
+        crate::cli::available()?;
+    }
+    let sid = id.clone();
+    let mode: Option<String> = app
+        .store
+        .run(move |c| {
+            c.query_row("SELECT engine_mode FROM sessions WHERE id=?1", [sid], |r| {
+                r.get(0)
+            })
+            .map_err(err)
+        })
+        .await?;
+    // Legacy engine ids came from the SDK bridge, never the installed CLI.
+    resume = resume_for_mode(resume, mode.as_deref(), &engine);
+    let sid = id.clone();
+    let mode = engine.clone();
+    let saved_resume = resume.clone();
+    app.store
+        .run(move |c| {
+            c.execute(
+                "UPDATE sessions SET engine_mode=?2,engine_session_id=?3 WHERE id=?1",
+                rusqlite::params![sid, mode, saved_resume],
+            )
+            .map_err(err)?;
+            Ok(())
+        })
+        .await?;
     let (sender, receiver) = mpsc::channel(32);
     let baseline = git(&path, &["status", "--porcelain=v1"]).await;
     let sid = id.clone();
@@ -90,6 +129,8 @@ pub async fn start(app: App, id: String, prompt: String, engine: String) -> Resu
     tokio::spawn(async move {
         let result = if engine == "demo" {
             demo(&app, &id, receiver).await
+        } else if engine == "cli" {
+            crate::cli::run(&app, &id, &path, &prompt, resume, receiver).await
         } else {
             bridge(&app, &id, &path, &prompt, resume, receiver).await
         };
@@ -288,4 +329,28 @@ async fn bridge(
         return Err("Engine exited without a completion event".into());
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod cli_resume_tests {
+    use super::resume_for_mode;
+    #[test]
+    fn switching_engine_never_resumes_another_engine() {
+        for (saved, requested) in [
+            (Some("demo"), "cli"),
+            (Some("cli"), "claude"),
+            (Some("claude"), "cli"),
+            (None, "cli"),
+        ] {
+            assert_eq!(resume_for_mode(Some("old".into()), saved, requested), None);
+        }
+        assert_eq!(
+            resume_for_mode(Some("cli".into()), Some("cli"), "cli"),
+            Some("cli".into())
+        );
+        assert_eq!(
+            resume_for_mode(Some("sdk".into()), None, "claude"),
+            Some("sdk".into())
+        );
+    }
 }

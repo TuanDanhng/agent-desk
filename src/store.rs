@@ -51,6 +51,20 @@ impl Store {
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL REFERENCES sessions(id),kind TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
             CREATE INDEX IF NOT EXISTS session_events ON events(session_id,id);
             UPDATE sessions SET status='interrupted' WHERE status IN ('running','waiting_approval');").map_err(|e| e.to_string())?;
+        let has_engine_mode = {
+            let mut columns = c.prepare("PRAGMA table_info(sessions)").map_err(err)?;
+            columns
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)?
+                .iter()
+                .any(|name| name == "engine_mode")
+        };
+        if !has_engine_mode {
+            c.execute("ALTER TABLE sessions ADD COLUMN engine_mode TEXT", [])
+                .map_err(err)?;
+        }
         Ok(Self(Arc::new(Mutex::new(c))))
     }
 
@@ -169,6 +183,28 @@ pub fn err(e: rusqlite::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_session_schema_migrates_idempotently() {
+        let path = std::env::temp_dir().join(format!("agent-desk-schema-{}", Uuid::new_v4()));
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'idle',engine_session_id TEXT,draft TEXT NOT NULL DEFAULT '',baseline TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);").unwrap();
+        drop(connection);
+        for _ in 0..2 {
+            drop(Store::open(&path).unwrap());
+        }
+        let connection = Connection::open(&path).unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('sessions') WHERE name='engine_mode'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(connection);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn persistence_and_recovery() {
         let path = std::env::temp_dir().join(format!("agent-desk-{}.sqlite", Uuid::new_v4()));
