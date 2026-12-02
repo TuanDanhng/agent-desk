@@ -1,0 +1,278 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte';
+  import { api } from './lib/api';
+  import type { State, Event, Health, Review, Task } from './lib/types';
+  import { messages, draftWriter, isSendShortcut } from './lib/logic.mjs';
+  import Markdown from './Markdown.svelte';
+
+  let state: State = { projects: [], tasks: [], sessions: [] };
+  let health: Health | null = null;
+  let selected = '';
+  let loading = true;
+  let error = '';
+  let eventError = '';
+  let busy = false;
+  let engine: 'demo' | 'claude' = 'demo';
+  let events: Record<string, Event[]> = {};
+  let drafts: Record<string, string> = {};
+  let dirty = new Set<string>();
+  let draftTimer: ReturnType<typeof setTimeout>;
+  let dialog: HTMLDialogElement;
+  let formKind: 'project' | 'task' = 'project';
+  let projectPath = '';
+  let taskTitle = '';
+  let projectId = '';
+  let formError = '';
+  let formBusy = false;
+  let reviewOpen = false;
+  let review: Review | null = null;
+  let reviewLoading = false;
+  let reviewError = '';
+  let reviewGeneration = 0;
+  let scroller: HTMLDivElement;
+  let nearBottom = true;
+  let newOutput = false;
+  let composing = false;
+  let resolved: Record<string, boolean> = {};
+  let pendingApprovals = new Set<string>();
+  let alive = true;
+  let refreshing: Promise<void> | undefined;
+
+  $: session = state.sessions.find((s) => s.id === selected);
+  $: task = state.tasks.find((t) => t.id === session?.task_id);
+  $: project = state.projects.find((p) => p.id === task?.project_id);
+  $: timeline = messages(events[selected] ?? []);
+  $: active = session?.status === 'running' || session?.status === 'waiting_approval';
+  $: attention = state.sessions.filter((s) => s.status === 'waiting_approval' || s.status === 'failed');
+  $: reviewTasks = state.tasks.filter((t) => t.status === 'review');
+
+  const writer = draftWriter(api.draft);
+  async function flush(id: string) {
+    if (!id || !dirty.has(id)) return;
+    const value = drafts[id] ?? '';
+    dirty.delete(id);
+    try { await writer(id, value); }
+    catch (e) { dirty.add(id); error = 'Draft not saved: ' + message(e); throw e; }
+  }
+  function editDraft(value: string) {
+    drafts = { ...drafts, [selected]: value };
+    dirty.add(selected);
+    clearTimeout(draftTimer);
+    const id = selected;
+    draftTimer = setTimeout(() => { void flush(id).catch(() => {}); }, 500);
+  }
+  function message(e: unknown) { return e instanceof Error ? e.message : String(e); }
+  function refresh() {
+    if (refreshing) return refreshing;
+    refreshing = (async () => {
+      const next = await api.state();
+      if (!alive) return;
+      state = next;
+      for (const s of next.sessions) if (!(s.id in drafts)) drafts[s.id] = s.draft ?? '';
+      drafts = { ...drafts };
+      if (!selected && next.sessions.length) selected = next.sessions[0].id;
+    })().finally(() => { refreshing = undefined; });
+    return refreshing;
+  }
+  async function connect() {
+    loading = true;
+    try { await Promise.all([refresh(), api.health().then((value) => { health = value; })]); error = ''; }
+    catch (e) { error = message(e); }
+    finally { loading = false; }
+  }
+  function choose(id: string) {
+    if (id === selected) return;
+    clearTimeout(draftTimer);
+    void flush(selected).catch(() => {});
+    selected = id;
+    eventError = '';
+    nearBottom = true;
+    newOutput = false;
+    review = null;
+    reviewGeneration++;
+    if (reviewOpen) void loadReview();
+    void tick().then(scrollBottom);
+  }
+  function scrollBottom() { if (scroller) scroller.scrollTop = scroller.scrollHeight; newOutput = false; nearBottom = true; }
+  async function poll() {
+    const id = selected;
+    if (!id) return;
+    try {
+      const previous = events[id] ?? [];
+      const after = previous.length ? previous[previous.length - 1].id : 0;
+      const batch = await api.events(id, after);
+      if (!alive) return;
+      if (batch.length) {
+        const current = events[id] ?? [];
+        const seen = new Set(current.map((e) => e.id));
+        events = { ...events, [id]: [...current, ...batch.filter((e) => !seen.has(e.id))].sort((a, b) => a.id - b.id) };
+        if (selected === id) {
+          const follow = nearBottom;
+          await tick();
+          if (follow) scrollBottom(); else newOutput = true;
+        }
+      }
+      if (selected === id) eventError = '';
+    } catch (e) { if (selected === id) eventError = message(e); }
+  }
+  onMount(() => {
+    alive = true;
+    void connect();
+    let timer: ReturnType<typeof setTimeout>;
+    let cycles = 0;
+    async function loop() {
+      await poll();
+      if (++cycles % 5 === 0) {
+        try { await refresh(); } catch (e) { error = message(e); }
+      }
+      if (alive) timer = setTimeout(loop, 400);
+    }
+    void loop();
+    const leave = () => { clearTimeout(draftTimer); for (const id of dirty) void flush(id).catch(() => {}); };
+    window.addEventListener('pagehide', leave);
+    return () => { alive = false; clearTimeout(timer); leave(); window.removeEventListener('pagehide', leave); };
+  });
+
+  async function send() {
+    const id = selected;
+    const prompt = (drafts[id] ?? '').trim();
+    if (!id || !prompt || busy || active || composing || (engine === 'claude' && !health?.engine_available)) return;
+    busy = true;
+    try {
+      clearTimeout(draftTimer);
+      await flush(id);
+      await api.send(id, prompt, engine);
+      // Preserve edits made while the request was in flight.
+      if ((drafts[id] ?? '').trim() === prompt) {
+        drafts = { ...drafts, [id]: '' }; dirty.add(id); await flush(id);
+      }
+      await refresh();
+      await poll();
+      error = '';
+    } catch (e) { error = message(e); }
+    finally { busy = false; }
+  }
+  async function stop() {
+    if (busy || !selected) return;
+    const id = selected;
+    busy = true;
+    try { await api.stop(id); await refresh(); } catch (e) { error = message(e); }
+    finally { busy = false; }
+  }
+  async function approve(requestId: string, allow: boolean) {
+    const id = selected;
+    const key = id + ':' + requestId;
+    if (pendingApprovals.has(key)) return;
+    pendingApprovals = new Set([...pendingApprovals, key]);
+    try { await api.approval(id, requestId, allow); resolved = { ...resolved, [key]: allow }; await refresh(); }
+    catch (e) { error = message(e); }
+    finally { pendingApprovals = new Set([...pendingApprovals].filter((v) => v !== key)); }
+  }
+  function approvalState(requestId: string): boolean | undefined {
+    const resolution = (events[selected] ?? []).findLast((e) => e.kind === 'approval_resolved' && e.payload.request_id === requestId);
+    return resolution ? Boolean(resolution.payload.allow) : resolved[selected + ':' + requestId];
+  }
+  function openForm(kind: 'project' | 'task') {
+    formKind = kind; formError = '';
+    projectId = project?.id ?? state.projects[0]?.id ?? '';
+    dialog.showModal();
+  }
+  async function submitForm(event: SubmitEvent) {
+    event.preventDefault();
+    if (formBusy) return;
+    formBusy = true;
+    try {
+      if (formKind === 'project') { await api.project(projectPath.trim()); projectPath = ''; }
+      else {
+        const created = await api.task(projectId, taskTitle.trim());
+        await refresh(); choose(created.session.id); taskTitle = '';
+      }
+      await refresh(); dialog.close();
+    } catch (e) { formError = message(e); }
+    finally { formBusy = false; }
+  }
+  async function loadReview() {
+    const id = selected;
+    const generation = ++reviewGeneration;
+    review = null; reviewError = ''; reviewLoading = true;
+    try { const value = await api.review(id); if (generation === reviewGeneration && id === selected) review = value; }
+    catch (e) { if (generation === reviewGeneration) reviewError = message(e); }
+    finally { if (generation === reviewGeneration) reviewLoading = false; }
+  }
+  async function changeStatus(value: Task['status']) {
+    if (!task || busy) return;
+    const id = task.id;
+    busy = true;
+    try { await api.status(id, value); await refresh(); } catch (e) { error = message(e); }
+    finally { busy = false; }
+  }
+  function taskSession(id: string) { return state.sessions.find((s) => s.task_id === id)?.id; }
+  function pretty(value: unknown) { return typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? ''; }
+</script>
+
+<svelte:head><title>{task ? task.title + ' · ' : ''}Agent Desk</title></svelte:head>
+
+<div class="workspace">
+  <aside class="sidebar" aria-label="Workspace navigation">
+    <div class="brand"><span class="brand-mark">a</span><div>agent desk<small>LOCAL WORKSPACE</small></div></div>
+    <div class="section-heading"><span>Projects</span><button class="icon-button" aria-label="Add project" onclick={() => openForm('project')}>+</button></div>
+    {#if loading && !state.projects.length}<p class="muted sidebar-note">Connecting to workspace…</p>{/if}
+    {#each state.projects as p}
+      <section class="project-group">
+        <div class="project-name" title={p.path}><span class="folder">▱</span>{p.name}</div>
+        {#each state.tasks.filter((t) => t.project_id === p.id) as t}
+          <div class="task-group"><div class="task-label">{t.title}<span class="tiny-status">{t.status.replace('_', ' ')}</span></div>
+            {#each state.sessions.filter((s) => s.task_id === t.id) as s, index}
+              <button class:chosen={selected === s.id} class="session-link" onclick={() => choose(s.id)}><span class="status-dot {s.status}"></span><span>Session {index + 1}<small>{s.status.replace('_', ' ')}</small></span></button>
+            {/each}
+          </div>
+        {/each}
+      </section>
+    {/each}
+    {#if !loading && !state.projects.length}<div class="sidebar-note muted">Connect a local project to create your first task.</div>{/if}
+    <button class="new-task" disabled={!state.projects.length} onclick={() => openForm('task')}>+ New task</button>
+    <div class="sidebar-footer"><span class="status-dot" class:running={health !== null}></span>{health ? 'Backend connected' : 'Backend unavailable'}<small>{health ? 'v' + health.version : 'Open the backend token URL'}</small></div>
+  </aside>
+
+  <main>
+    <header class="topbar"><div class="breadcrumbs">{project?.name ?? 'Your workspace'}<span>/</span><strong>{task?.title ?? 'Overview'}</strong></div><span class="local-label">LOCAL ONLY</span></header>
+    {#if error}<div class="error-banner" role="alert"><span>{error}</span><button onclick={() => { void connect(); }}>Reconnect</button><button class="quiet" aria-label="Dismiss error" onclick={() => error = ''}>×</button></div>{/if}
+    {#if session && task}
+      <div class="session-header"><div><div class="eyebrow">WORK SESSION</div><h1>{task.title}</h1><div class="session-meta"><span class="status-dot {session.status}"></span>{session.status.replace('_', ' ')}<span>·</span><span>{new Date(session.created_at).toLocaleString()}</span></div></div><div class="header-actions"><label class="sr-only" for="task-status">Task status</label><select id="task-status" value={task.status} disabled={busy} onchange={(e) => changeStatus(e.currentTarget.value as Task['status'])}><option value="todo">To do</option><option value="in_progress">In progress</option><option value="review">Review</option><option value="done">Done</option></select><button class:chosen={reviewOpen} onclick={() => { reviewOpen = !reviewOpen; if (reviewOpen) void loadReview(); }}>Review changes</button></div></div>
+      <div class="session-body" class:with-review={reviewOpen}>
+        <section class="conversation" aria-label="Session conversation">
+          <div class="mode-notice"><span class="mode-chip">{engine === 'demo' ? 'DEMO' : 'CLAUDE'}</span><span>{engine === 'demo' ? 'Simulation mode. No AI calls are made.' : 'Live engine. Prompts and approved tools run through the configured backend.'}</span></div>
+          {#if eventError}<div class="error-banner" role="alert">{eventError} Retrying…</div>{/if}
+          <div class="timeline" bind:this={scroller} onscroll={() => { nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 100; if (nearBottom) newOutput = false; }}>
+            {#if !timeline.length}<div class="conversation-empty"><div class="empty-symbol">↗</div><h2>A clear space to build.</h2><p>Describe the next step. Review tool requests<br />and changes before moving forward.</p></div>{/if}
+            {#each timeline as item (item.id)}
+              {#if item.kind === 'text' || item.kind === 'user'}
+                <article class="message" class:user={item.kind === 'user'}><div class="message-label"><span class="avatar">{item.kind === 'user' ? 'Y' : 'a'}</span>{item.kind === 'user' ? 'You' : 'Agent'}</div><Markdown text={String(item.payload.text ?? '')} /></article>
+              {:else if item.kind === 'permission'}
+                {@const requestId = String(item.payload.request_id)}
+                {@const decision = approvalState(requestId)}
+                <article class="permission-card"><div class="eyebrow">PERMISSION REQUEST</div><h3>{String(item.payload.tool ?? 'Tool')}</h3><pre>{pretty(item.payload.input)}</pre>{#if decision !== undefined}<p class="muted">{decision ? 'Allowed' : 'Denied'}</p>{:else}<p>This tool is waiting for your approval.</p><div class="button-row"><button class="primary" disabled={pendingApprovals.has(selected + ':' + requestId)} onclick={() => approve(requestId, true)}>Allow tool</button><button disabled={pendingApprovals.has(selected + ':' + requestId)} onclick={() => approve(requestId, false)}>Deny</button></div>{/if}</article>
+              {:else if item.kind === 'tool' || item.kind === 'tool_result'}
+                <details class="tool-event"><summary>{item.kind === 'tool' ? 'Tool · ' + String(item.payload.name ?? '') : 'Tool result' + (item.payload.exit_code !== undefined ? ' · exit ' + item.payload.exit_code : '')}</summary><pre>{pretty(item.kind === 'tool' ? item.payload.input : item.payload.content)}</pre></details>
+              {:else if item.kind === 'error'}<div class="event-error" role="alert">{String(item.payload.message ?? 'Engine error')}</div>
+              {:else if item.kind === 'system'}<div class="system-event">{String(item.payload.text ?? '')}</div>
+              {:else if item.kind === 'done'}<div class="system-event">Turn complete</div>{/if}
+            {/each}
+            {#if active}<div class="activity" role="status"><span class="status-dot running"></span>{session.status === 'waiting_approval' ? 'Waiting for your approval' : 'Engine is working…'}</div>{/if}
+          </div>
+          {#if newOutput}<button class="new-output" onclick={scrollBottom}>New output ↓</button>{/if}
+          <form class="composer" onsubmit={(e) => { e.preventDefault(); void send(); }}>
+            <label class="sr-only" for="prompt">Message for this session</label><textarea id="prompt" placeholder="Describe what you want to work on…" value={drafts[selected] ?? ''} oninput={(e) => editDraft(e.currentTarget.value)} oncompositionstart={() => composing = true} oncompositionend={() => composing = false} onkeydown={(e) => { if (isSendShortcut(e) && !composing) { e.preventDefault(); void send(); } }} rows="3"></textarea>
+            <div class="composer-toolbar"><div class="engine-select"><label for="engine">Engine</label><select id="engine" bind:value={engine} disabled={active || busy}><option value="demo">Demo · no AI</option><option value="claude" disabled={!health?.engine_available}>Claude{!health?.engine_available ? ' · unavailable' : ''}</option></select></div><div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || (engine === 'claude' && !health?.engine_available)}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div></div>
+            {#if !health?.engine_available}<small class="engine-hint">Claude requires an engine configured on the backend. Demo remains available.</small>{/if}
+          </form>
+        </section>
+        {#if reviewOpen}<aside class="review-panel" aria-label="Git review"><div class="review-heading"><h2>Working tree</h2><button class="quiet" disabled={reviewLoading} onclick={loadReview}>Refresh</button><button class="quiet" aria-label="Close review" onclick={() => reviewOpen = false}>×</button></div><p class="review-warning">Raw repository diff. The baseline may include existing changes; this view does not attribute changes to this session.</p>{#if reviewLoading}<p class="muted">Reading git changes…</p>{:else if reviewError}<p class="event-error" role="alert">{reviewError}</p>{:else if review}<dl><dt>Baseline</dt><dd>{review.baseline}</dd><dt>Current</dt><dd>{review.current}</dd></dl><h3>Raw diff</h3><pre class="diff">{review.diff || 'No tracked changes reported.'}</pre><h3>Untracked files</h3>{#if review.untracked.length}<ul>{#each review.untracked as file}<li><code>{file}</code></li>{/each}</ul>{:else}<p class="muted">No untracked files reported.</p>{/if}{/if}</aside>{/if}
+      </div>
+    {:else}<section class="welcome"><div class="eyebrow">YOUR LOCAL COMMAND CENTER</div><h1>Good work starts<br />with a little focus.</h1><p>Projects, conversations, approvals, and changes.<br />One calm workspace. Your machine.</p><button class="primary" onclick={() => openForm(state.projects.length ? 'task' : 'project')}>{state.projects.length ? 'Create a task' : 'Add your first project'} <span>↗</span></button></section>{/if}
+  </main>
+
+  <aside class="attention" aria-label="Needs attention"><div class="section-heading"><span>Needs attention</span><span class="count">{attention.length + reviewTasks.length}</span></div><p class="muted attention-intro">The things that need a human.</p>{#each attention as s}{@const t = state.tasks.find((t) => t.id === s.task_id)}<button class="attention-card" onclick={() => choose(s.id)}><span class="attention-tag" class:failed={s.status === 'failed'}>{s.status === 'waiting_approval' ? 'Approval needed' : 'Session failed'}</span><strong>{t?.title ?? 'Session'}</strong><small>{s.status === 'failed' ? 'Open session to inspect the error' : 'Review the requested tool'}</small><span class="card-arrow">↗</span></button>{/each}{#each reviewTasks as t}<button class="attention-card" disabled={!taskSession(t.id)} onclick={() => { const id = taskSession(t.id); if (id) { choose(id); reviewOpen = true; void loadReview(); } }}><span class="attention-tag review-tag">Ready for review</span><strong>{t.title}</strong><small>Inspect the working tree</small><span class="card-arrow">↗</span></button>{/each}{#if !attention.length && !reviewTasks.length}<div class="all-clear"><span>✓</span><strong>All clear</strong><p>Approvals, failed sessions, and<br />tasks in review will appear here.</p></div>{/if}<div class="attention-footer">You stay in control.<br /><span>Review, approve, then move forward.</span></div></aside>
+</div>
+
+<dialog bind:this={dialog} oncancel={(e) => { if (formBusy) e.preventDefault(); }}><form onsubmit={submitForm}><div class="dialog-heading"><h2>{formKind === 'project' ? 'Add a project' : 'Create a task'}</h2><button type="button" class="quiet" disabled={formBusy} aria-label="Close dialog" onclick={() => dialog.close()}>×</button></div>{#if formKind === 'project'}<p class="muted">Use an absolute path on the backend machine.</p><label for="project-path">Project path</label><input id="project-path" bind:value={projectPath} required placeholder="/path/to/your/project" disabled={formBusy} />{:else}<label for="task-project">Project</label><select id="task-project" bind:value={projectId} required disabled={formBusy}>{#each state.projects as p}<option value={p.id}>{p.name}</option>{/each}</select><label for="task-title">Task title</label><input id="task-title" bind:value={taskTitle} required maxlength="300" placeholder="What would you like to build?" disabled={formBusy} />{/if}{#if formError}<p class="event-error" role="alert">{formError}</p>{/if}<div class="dialog-actions"><button type="button" disabled={formBusy} onclick={() => dialog.close()}>Cancel</button><button class="primary" disabled={formBusy || (formKind === 'project' ? !projectPath.trim() : !taskTitle.trim() || !projectId)}>{formBusy ? 'Creating…' : formKind === 'project' ? 'Add project' : 'Create task'}</button></div></form></dialog>

@@ -1,0 +1,52 @@
+import type { State, Health, Event, Review, Project, Task, Session } from './types';
+
+declare global { interface Window { __AGENT_DESK_API__?: string } }
+// Optional runtime override must be same-origin or loopback; never send the token elsewhere.
+const configured = window.__AGENT_DESK_API__ ?? import.meta.env.VITE_API_BASE ?? '/api';
+const target = new URL(configured, location.origin);
+const local = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname);
+if (target.origin !== location.origin && (!local || !['http:', 'https:'].includes(target.protocol))) {
+  throw new Error('API must be same-origin or localhost.');
+}
+const base = target.href.replace(/\/$/, '');
+const fragment = new URLSearchParams(location.hash.slice(1));
+let token = fragment.get('token') ?? '';
+try {
+  if (fragment.has('token')) sessionStorage.setItem('agent-desk-token', token);
+  else token = sessionStorage.getItem('agent-desk-token') ?? '';
+} catch { /* In-memory token still works when storage is blocked. */ }
+if (fragment.has('token')) {
+  fragment.delete('token');
+  history.replaceState(null, '', location.pathname + location.search + (fragment.size ? '#' + fragment : ''));
+}
+
+async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const response = await fetch(base + path, {
+    method,
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) throw new Error('Access denied. Open the token URL printed by the backend to reconnect.');
+    const detail = await response.text();
+    throw new Error(`${method} ${path}: ${response.status} ${detail.slice(0, 250)}`);
+  }
+  if (response.status === 204) return undefined as T;
+  const text = await response.text();
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+const sessionPath = (id: string) => '/sessions/' + encodeURIComponent(id);
+export const api = {
+  state: () => request<State>('/state'),
+  health: () => request<Health>('/health'),
+  project: (path: string) => request<Project>('/projects', 'POST', { path }),
+  task: (project_id: string, title: string) => request<{ task: Task; session: Session }>('/tasks', 'POST', { project_id, title }),
+  events: (id: string, after: number) => request<Event[]>(sessionPath(id) + '/events?after=' + after),
+  send: (id: string, prompt: string, engine: 'demo' | 'claude') => request(sessionPath(id) + '/send', 'POST', { prompt, engine }),
+  stop: (id: string) => request(sessionPath(id) + '/stop', 'POST'),
+  approval: (id: string, request_id: string, allow: boolean) => request(sessionPath(id) + '/approval', 'POST', { request_id, allow }),
+  draft: (id: string, draft: string) => request(sessionPath(id) + '/draft', 'PUT', { draft }),
+  review: (id: string) => request<Review>(sessionPath(id) + '/review'),
+  status: (id: string, status: Task['status']) => request('/tasks/' + encodeURIComponent(id) + '/status', 'POST', { status }),
+};
