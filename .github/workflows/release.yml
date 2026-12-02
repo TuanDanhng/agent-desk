@@ -81,16 +81,3 @@ jobs:
           else
             gh release upload "$TAG" dist/*.deb dist/*.sha256 --clobber
           fi
-
-  apt:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: release
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/apt.yml
-    with:
-      tag: ${{ github.ref_name }}
-    secrets:
-      APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
