@@ -1,6 +1,6 @@
 [package]
 name = "agent-desk"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "Local task and session workspace for coding agents"
@@ -16,6 +16,7 @@ tower-http = { version = "0.6", features = ["fs", "set-header"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
+url = "2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
