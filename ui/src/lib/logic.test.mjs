@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { markdownBlocks, messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, sendPayload, validModel, modelForEngine, validProviderEndpoint } from './logic.mjs';
+import { appendMessages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, sendPayload, validModel, modelForEngine, validProviderEndpoint } from './logic.mjs';
 
 test('local CLI readiness is independent of optional API credentials', () => {
   assert.equal(engineReady('cli', null, { engine_available: true }), false);
@@ -183,12 +183,6 @@ test('settings API sends explicit migration only and never exposes credential er
   }
 });
 
-test('markdown keeps HTML as text and supports incomplete streaming fences', () => {
-  const blocks = markdownBlocks('<script>alert(1)</script>\n```ts\nconst x = 1;');
-  assert.equal(blocks[0].code, false);
-  assert.equal(blocks[0].text, '<script>alert(1)</script>');
-  assert.deepEqual(blocks[1], { code: true, language: 'ts', text: 'const x = 1;' });
-});
 test('text deltas join without mutating events or crossing tool boundaries', () => {
   const events = [
     { id: 1, kind: 'text', payload: { text: 'hel' } },
@@ -196,8 +190,15 @@ test('text deltas join without mutating events or crossing tool boundaries', () 
     { id: 3, kind: 'tool', payload: { name: 'read' } },
     { id: 4, kind: 'text', payload: { text: 'again' } },
   ];
-  assert.equal(messages(events)[0].payload.text, 'hello');
-  assert.equal(messages(events).length, 3);
+  const result = [];
+  const cursor = appendMessages(result, events.slice(0, 2));
+  const unchanged = result[0];
+  assert.equal(appendMessages(result, events.slice(1), cursor), 4);
+  assert.equal(result[0].payload.text, 'hello');
+  assert.equal(result[0], unchanged);
+  assert.equal(result.length, 3);
+  assert.equal(appendMessages(result, [{ id: 5, kind: 'text', payload: { text: '!' } }], 4), 5);
+  assert.equal(result[2].payload.text, 'again!');
   assert.equal(events[0].payload.text, 'hel');
 });
 test('draft writes serialize per session, independently of session switching', async () => {

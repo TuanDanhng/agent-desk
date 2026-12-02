@@ -1,0 +1,68 @@
+.markdown {
+  min-width: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.markdown :is(p, ul, ol, blockquote, hr, .code-block, .markdown-table) {
+  margin: 0 0 .85em;
+}
+
+.markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1em 0 .4em;
+  font-weight: 650;
+  line-height: 1.35;
+  letter-spacing: normal;
+  font-size: 1em;
+}
+
+.markdown h1 { font-size: 1.45em; }
+.markdown h2 { font-size: 1.25em; }
+.markdown h3 { font-size: 1.1em; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child,
+.markdown :is(li, blockquote) > :last-child { margin-bottom: 0; }
+.markdown :is(ul, ol) { padding-inline-start: 1.65em; }
+.markdown li + li { margin-top: .2em; }
+
+.markdown blockquote {
+  border-inline-start: 3px solid var(--line);
+  padding-inline-start: .9em;
+  color: var(--muted);
+}
+
+.markdown hr { border: 0; border-top: 1px solid var(--line); }
+.markdown a { color: var(--teal); text-decoration: underline; }
+.markdown :not(pre) > code {
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 .25em;
+  font-size: .9em;
+}
+
+.markdown .markdown-table {
+  max-width: 100%;
+  overflow: auto;
+}
+
+.markdown table { border-collapse: collapse; font-size: .95em; }
+.markdown :is(th, td) {
+  min-width: 5ch;
+  border: 1px solid var(--line);
+  padding: .36em .65em;
+  text-align: start;
+  vertical-align: top;
+}
+.markdown th { background: var(--raised); }
+
+.markdown .code-heading { gap: 1em; }
+.markdown .markdown-copy { flex: none; min-height: 28px; }
+.markdown .code-block pre { tab-size: 4; }
+.markdown :is(pre, .markdown-table, .markdown-copy):focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: -2px;
+}
+.markdown .markdown-copy-status { display: block; color: var(--muted); font-size: .85em; }
+.markdown .markdown-copy-status:not(:empty) { padding: 0 1em .65em; }

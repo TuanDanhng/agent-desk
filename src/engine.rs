@@ -366,6 +366,11 @@ async fn bridge(
                     Some("permission")=>{app.store.status(id.into(),"waiting_approval").await?;app.store.event(id.into(),"permission",json!({"request_id":value["request_id"],"tool":value["tool"],"input":value["input"]})).await?;}
                     Some("message")=> {
                         let m=&value["message"];
+                        if m["type"] == "system" && m["subtype"] == "init"
+                            && let Some(model) = m["model"].as_str().filter(|model| !model.trim().is_empty() && model.len() <= 128 && !model.chars().any(char::is_control))
+                        {
+                            app.store.event(id.into(), "system", json!({"text":format!("Model: {model}"),"model":model})).await?;
+                        }
                         if let Some(sid)=m["session_id"].as_str() {let sid=sid.to_string();let id=id.to_string();app.store.run(move|c|{c.execute("UPDATE sessions SET engine_session_id=?2 WHERE id=?1",rusqlite::params![id,sid]).map_err(err)?;Ok(())}).await?;}
                         if m["type"]=="stream_event" && m["event"]["type"]=="content_block_delta" && m["event"]["delta"]["type"]=="text_delta" {
                             streamed=true;app.store.event(id.into(),"text",json!({"text":m["event"]["delta"]["text"]})).await?;

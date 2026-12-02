@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { api } from './lib/api';
   import type { State, Event, Health, CliStatus, Engine, Models, Settings, Review, Task, Provider, ProviderRuntime } from './lib/types';
-  import { messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, validModel, modelForEngine, validProviderEndpoint } from './lib/logic.mjs';
+  import { appendMessages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, validModel, modelForEngine, validProviderEndpoint } from './lib/logic.mjs';
   import Markdown from './Markdown.svelte';
   import { themes, getSavedTheme, setTheme } from './lib/themes';
 
@@ -48,7 +48,21 @@
   $: modelInfo = modelLists[engine]?.models.find((entry) => entry.id === model);
   $: effortLevels = modelInfo?.effort_levels ?? [];
   $: if (effort && !modelLoading[engine] && modelLists[engine] && !effortLevels.includes(effort)) effort = '';
-  let customModel: HTMLInputElement;
+  let customModel = false;
+  let configOpen = false;
+  let configButton: HTMLElement;
+  let config: HTMLDetailsElement;
+  const engineLabels: Record<Engine, string> = { cli: 'Claude CLI', claude: 'Claude SDK', agy: 'Antigravity', codex: 'Codex', provider: 'Custom provider', demo: 'Demo' };
+  $: providerLabel = engine === 'provider' ? selectedProvider?.name ?? 'Custom provider' : engineLabels[engine];
+  let reportedModels: Record<string, string> = {};
+  $: matchesLastRun = session?.engine_mode === engine && (session.model ?? '') === model && (session.effort ?? '') === effort && (engine !== 'provider' || session.provider_id === providerId);
+  $: actualModel = matchesLastRun ? reportedModels[selected] : undefined;
+  $: modelLabel = (actualModel && actualModel !== model ? actualModel : modelInfo?.name) || model || (engine === 'provider' ? selectedProvider?.model : '') || 'Default model';
+  $: effortLabel = effort || modelInfo?.default_effort || 'Default effort';
+  function closeConfig(restoreFocus = false) {
+    configOpen = false;
+    if (restoreFocus) configButton?.focus();
+  }
   let modelLists: Partial<Record<Engine, Models>> = {};
   let modelLoading: Partial<Record<Engine, boolean>> = {};
   let modelDrafts: Record<string, Partial<Record<Engine, string>>> = {};
@@ -56,6 +70,8 @@
 
   $: if (selected && selected !== loadedSession && state.sessions.some((s) => s.id === selected)) {
     loadedSession = selected;
+    closeConfig();
+    customModel = false;
     const saved = state.sessions.find((s) => s.id === selected)!;
     engine = saved.engine_mode ?? 'cli';
     providerId = providerDrafts[selected] ?? saved.provider_id ?? '';
@@ -73,6 +89,7 @@
   }
   function changeEngine(mode: Engine) {
     engine = mode;
+    customModel = false;
     effort = '';
     const saved = state.sessions.find((s) => s.id === selected);
     model = saved ? modelForEngine(saved, modelDrafts[selected] ?? {}, mode) : '';
@@ -90,7 +107,10 @@
   let settingsError = '';
   let settingsNotice = '';
   let firstConnection = true;
-  let events: Record<string, Event[]> = {};
+  let timelines: Record<string, Event[]> = {};
+  const cursors = new Map<string, number>();
+  let decisions: Record<string, boolean> = {};
+  let scrollFrame = 0;
   let drafts: Record<string, string> = {};
   let dirty = new Set<string>();
   let draftTimer: ReturnType<typeof setTimeout>;
@@ -121,7 +141,7 @@
   $: session = state.sessions.find((s) => s.id === selected);
   $: task = state.tasks.find((t) => t.id === session?.task_id);
   $: project = state.projects.find((p) => p.id === task?.project_id);
-  $: timeline = messages(events[selected] ?? []);
+  $: timeline = timelines[selected] ?? [];
   $: active = session?.status === 'running' || session?.status === 'waiting_approval';
   $: attention = state.sessions.filter((s) => s.status === 'waiting_approval' || s.status === 'failed');
   $: reviewTasks = state.tasks.filter((t) => t.status === 'review');
@@ -148,8 +168,8 @@
       const next = await api.state();
       if (!alive) return;
       state = next;
-      for (const s of next.sessions) if (!(s.id in drafts)) drafts[s.id] = s.draft ?? '';
-      drafts = { ...drafts };
+      const missing = next.sessions.filter((s) => !(s.id in drafts));
+      if (missing.length) drafts = { ...drafts, ...Object.fromEntries(missing.map((s) => [s.id, s.draft ?? ''])) };
       if (!selected && next.sessions.length) selected = next.sessions[0].id;
     })().finally(() => { refreshing = undefined; });
     return refreshing;
@@ -287,18 +307,27 @@
     const id = selected;
     if (!id) return;
     try {
-      const previous = events[id] ?? [];
-      const after = previous.length ? previous[previous.length - 1].id : 0;
-      const batch = await api.events(id, after);
+      const batch = await api.events(id, cursors.get(id) ?? 0);
       if (!alive) return;
-      if (batch.length) {
-        const current = events[id] ?? [];
-        const seen = new Set(current.map((e) => e.id));
-        events = { ...events, [id]: [...current, ...batch.filter((e) => !seen.has(e.id))].sort((a, b) => a.id - b.id) };
+      const after = cursors.get(id) ?? 0;
+      if (batch.length && batch[batch.length - 1].id > after) {
+        const current = timelines[id] ?? [];
+        for (const event of batch) {
+          if (event.id <= after) continue;
+          if (event.kind === 'approval_resolved') decisions[id + ':' + event.payload.request_id] = Boolean(event.payload.allow);
+          if (event.kind === 'user') delete reportedModels[id];
+          if (event.kind === 'system' && typeof event.payload.model === 'string') reportedModels[id] = event.payload.model;
+        }
+        cursors.set(id, appendMessages(current, batch, after));
+        timelines[id] = current;
         if (selected === id) {
-          const follow = nearBottom;
-          await tick();
-          if (follow) scrollBottom(); else newOutput = true;
+          if (nearBottom) {
+            await tick();
+            if (!scrollFrame && selected === id) scrollFrame = requestAnimationFrame(() => {
+              scrollFrame = 0;
+              if (selected === id && nearBottom) scrollBottom();
+            });
+          } else newOutput = true;
         }
       }
       if (selected === id) eventError = '';
@@ -310,16 +339,18 @@
     let timer: ReturnType<typeof setTimeout>;
     let cycles = 0;
     async function loop() {
-      await poll();
-      if (++cycles % 5 === 0) {
+      if (!document.hidden) await poll();
+      if (!document.hidden && ++cycles % (active ? 4 : 2) === 0) {
         try { await refresh(); } catch (e) { error = message(e); }
       }
-      if (alive) timer = setTimeout(loop, 400);
+      if (alive) timer = setTimeout(loop, document.hidden ? 1500 : active ? 350 : 1000);
     }
     void loop();
     const leave = () => { clearTimeout(draftTimer); for (const id of dirty) void flush(id).catch(() => {}); };
+    const resume = () => { if (!document.hidden) { void poll(); void refresh().catch(() => {}); } };
+    document.addEventListener('visibilitychange', resume);
     window.addEventListener('pagehide', leave);
-    return () => { alive = false; clearTimeout(timer); leave(); window.removeEventListener('pagehide', leave); };
+    return () => { alive = false; clearTimeout(timer); cancelAnimationFrame(scrollFrame); leave(); document.removeEventListener('visibilitychange', resume); window.removeEventListener('pagehide', leave); };
   });
 
   async function send() {
@@ -332,6 +363,7 @@
     const requestEffort = effortLevels.includes(effort) ? effort : '';
     if (modelInfo?.variant_effort && !requestEffort) { error = 'Choose a thinking level for this Antigravity model, or choose a specific variant.'; return; }
     if (requestEngine === 'provider' && (!selectedProvider || !window.confirm(`Send this conversation to ${selectedProvider.endpoint}? The provider will receive your conversation and tool context using its configured API key.`))) return;
+    closeConfig();
     busy = true;
     try {
       clearTimeout(draftTimer);
@@ -362,10 +394,6 @@
     try { await api.approval(id, requestId, allow); resolved = { ...resolved, [key]: allow }; await refresh(); }
     catch (e) { error = message(e); }
     finally { pendingApprovals = new Set([...pendingApprovals].filter((v) => v !== key)); }
-  }
-  function approvalState(requestId: string): boolean | undefined {
-    const resolution = (events[selected] ?? []).findLast((e) => e.kind === 'approval_resolved' && e.payload.request_id === requestId);
-    return resolution ? Boolean(resolution.payload.allow) : resolved[selected + ':' + requestId];
   }
   function openForm(kind: 'project' | 'task') {
     formKind = kind; formError = '';
@@ -407,6 +435,8 @@
 
 <svelte:head><title>{task ? task.title + ' · ' : ''}Agent Desk</title></svelte:head>
 
+<svelte:window onpointerdown={(event) => { if (configOpen && event.target instanceof Node && !config?.contains(event.target)) closeConfig(); }} onkeydown={(event) => { if (configOpen && event.key === 'Escape') { event.preventDefault(); closeConfig(true); } }} />
+
 <div class="workspace">
   <aside class="sidebar" aria-label="Workspace navigation">
     <div class="brand"><img class="brand-mark" src="/logo.svg" alt="" /><div>agent desk<small>LOCAL WORKSPACE</small></div></div>
@@ -437,16 +467,16 @@
       <div class="session-header"><div><div class="eyebrow">WORK SESSION</div><h1>{task.title}</h1><div class="session-meta"><span class="status-dot {session.status}"></span>{session.status.replace('_', ' ')}<span>·</span><span>{new Date(session.created_at).toLocaleString()}</span></div></div><div class="header-actions"><label class="sr-only" for="task-status">Task status</label><select id="task-status" value={task.status} disabled={busy} onchange={(e) => changeStatus(e.currentTarget.value as Task['status'])}><option value="todo">To do</option><option value="in_progress">In progress</option><option value="review">Review</option><option value="done">Done</option></select><button class:chosen={reviewOpen} onclick={() => { reviewOpen = !reviewOpen; if (reviewOpen) void loadReview(); }}>Review changes</button></div></div>
       <div class="session-body" class:with-review={reviewOpen}>
         <section class="conversation" aria-label="Session conversation">
-          <div class="mode-notice"><span class="mode-chip">{engine === 'demo' ? 'DEMO' : engine === 'cli' ? 'LOCAL CLI' : engine === 'agy' ? 'AGY / ACP' : engine === 'codex' ? 'CODEX CLI' : engine === 'provider' ? (selectedProvider?.runtime === 'claude_cli' ? 'CLAUDE CLI / GATEWAY' : 'CODEX / RESPONSES') : 'API / SDK'}</span><span>{engine === 'demo' ? 'Simulation mode. No AI calls are made.' : engine === 'cli' ? 'Creates or resumes CLI sessions managed by this app, not an arbitrary running terminal session. CLI prompts requiring approval are currently denied; app approval cards apply to AGY / ACP and API / SDK modes.' : engine === 'agy' ? 'Uses the installed AGY CLI over ACP. Real tool permission requests appear as approval cards below. Login is managed by AGY in your terminal.' : engine === 'codex' ? 'Uses your installed Codex CLI and its own terminal login. Agent Desk never reads its login tokens.' : engine === 'provider' ? 'Uses the installed CLI for the selected provider. No provider connection is made until you explicitly send.' : 'Optional API / SDK engine. Tool approval cards below apply to this mode.'}</span></div>
+
           {#if eventError}<div class="error-banner" role="alert">{eventError} Retrying…</div>{/if}
           <div class="timeline" bind:this={scroller} onscroll={() => { nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 100; if (nearBottom) newOutput = false; }}>
             {#if !timeline.length}<div class="conversation-empty"><div class="empty-symbol">↗</div><h2>A clear space to build.</h2><p>Describe the next step. Review tool requests<br />and changes before moving forward.</p></div>{/if}
             {#each timeline as item (item.id)}
               {#if item.kind === 'text' || item.kind === 'user'}
-                <article class="message" class:user={item.kind === 'user'}><div class="message-label"><span class="avatar">{item.kind === 'user' ? 'Y' : 'a'}</span>{item.kind === 'user' ? 'You' : 'Agent'}</div><Markdown text={String(item.payload.text ?? '')} /></article>
+                <article class="message" class:user={item.kind === 'user'}><div class="message-label"><span class="avatar">{item.kind === 'user' ? 'Y' : 'a'}</span>{item.kind === 'user' ? 'You' : 'Agent'}</div>{#if item.kind === 'user'}<div class="user-text">{String(item.payload.text ?? '')}</div>{:else}<Markdown text={String(item.payload.text ?? '')} />{/if}</article>
               {:else if item.kind === 'permission'}
                 {@const requestId = String(item.payload.request_id)}
-                {@const decision = approvalState(requestId)}
+                {@const decision = decisions[selected + ':' + requestId] ?? resolved[selected + ':' + requestId]}
                 <article class="permission-card"><div class="eyebrow">PERMISSION REQUEST</div><h3>{String(item.payload.tool ?? 'Tool')}</h3><pre>{pretty(item.payload.input)}</pre>{#if decision !== undefined}<p class="muted">{decision ? 'Allowed' : 'Denied'}</p>{:else}<p>This tool is waiting for your approval.</p><div class="button-row"><button class="primary" disabled={pendingApprovals.has(selected + ':' + requestId)} onclick={() => approve(requestId, true)}>Allow tool</button><button disabled={pendingApprovals.has(selected + ':' + requestId)} onclick={() => approve(requestId, false)}>Deny</button></div>{/if}</article>
               {:else if item.kind === 'tool' || item.kind === 'tool_result'}
                 <details class="tool-event"><summary>{item.kind === 'tool' ? 'Tool · ' + String(item.payload.name ?? '') : 'Tool result' + (item.payload.exit_code !== undefined ? ' · exit ' + item.payload.exit_code : '')}</summary><pre>{pretty(item.kind === 'tool' ? item.payload.input : item.payload.content)}</pre></details>
@@ -459,7 +489,17 @@
           {#if newOutput}<button class="new-output" onclick={scrollBottom}>New output ↓</button>{/if}
           <form class="composer" onsubmit={(e) => { e.preventDefault(); void send(); }}>
             <label class="sr-only" for="prompt">Message for this session</label><textarea id="prompt" placeholder="Describe what you want to work on…" value={drafts[selected] ?? ''} oninput={(e) => editDraft(e.currentTarget.value)} oncompositionstart={() => composing = true} oncompositionend={() => composing = false} onkeydown={(e) => { if (isSendShortcut(e) && !composing) { e.preventDefault(); void send(); } }} rows="3"></textarea>
-            <div class="composer-toolbar"><div class="engine-select"><label for="engine">Engine</label><select id="engine" value={engine} onchange={(e) => changeEngine(e.currentTarget.value as Engine)} disabled={active || busy}><option value="cli">Local Claude Code CLI{needsCliSetup(cli) ? ' · setup required' : ''}</option><option value="claude">API / SDK · optional{!health?.engine_available ? ' · setup required' : ''}</option><option value="agy">AGY / ACP{!agy?.installed ? ' · setup required' : ''}</option><option value="codex">Local Codex CLI{needsCliSetup(codex) ? ' · setup required' : ''}</option><option value="provider">Custom provider</option><option value="demo">Demo · simulation, no AI</option></select></div><div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready || !!modelError}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div></div>
+            <div class="composer-toolbar">
+              <details class="run-config" bind:this={config} bind:open={configOpen}>
+                <summary bind:this={configButton} aria-label="Configure agent, model and reasoning" title={`${providerLabel} · ${modelLabel} · ${effortLabel}`}>
+                  <span class="run-provider">{providerLabel}</span>
+                  {#if engine !== 'demo'}<span class="run-model">{modelLabel}</span><span class="run-effort">{effortLabel}</span>{/if}
+                  <span class="run-chevron" aria-hidden="true">⌃</span>
+                </summary>
+                {#if configOpen}
+                  <section class="run-panel" aria-label="Run configuration">
+                    <header><strong>Run configuration</strong><button type="button" class="quiet" onclick={() => closeConfig(true)}>Done</button></header>
+                    <div class="model-controls"><label for="engine">Engine</label><select id="engine" value={engine} onchange={(e) => changeEngine(e.currentTarget.value as Engine)} disabled={active || busy}><option value="cli">Local Claude Code CLI{needsCliSetup(cli) ? ' · setup required' : ''}</option><option value="claude">Claude SDK{!health?.engine_available ? ' · setup required' : ''}</option><option value="agy">Antigravity{!agy?.installed ? ' · setup required' : ''}</option><option value="codex">Local Codex CLI{needsCliSetup(codex) ? ' · setup required' : ''}</option><option value="provider">Custom provider</option><option value="demo">Demo</option></select></div>
             {#if engine === 'provider'}
               <div class="model-controls"><label for="provider">Provider</label><select id="provider" value={providerId} disabled={active || busy} onchange={(e) => changeProvider(e.currentTarget.value)}><option value="">Select a profile</option>{#each providers as profile}<option value={profile.id}>{profile.name} · {profile.endpoint}{!profile.key_configured ? ' · key missing' : ''}</option>{/each}</select></div>
               {#if selectedProvider}<p class="storage-warning">Destination: <strong>{selectedProvider.endpoint}</strong><br />{selectedProvider.runtime === 'claude_cli' ? 'Anthropic-compatible gateway via Claude CLI; project tools are disabled.' : 'OpenAI Responses via Codex; Chat Completions is not supported.'} Sending shares this conversation and tool context with that URL. You will be asked to confirm before sending.</p>{/if}
@@ -468,12 +508,12 @@
             {#if engine !== 'demo'}
               <div class="model-controls">
                 <label for="model">Model</label>
-                <select id="model" value={modelLists[engine]?.models.some((m) => m.id === model) || model === '' ? model : '__custom__'} disabled={active || busy} onchange={(e) => { if (e.currentTarget.value !== '__custom__') changeModel(e.currentTarget.value); else { customModel?.focus(); } }}>
+                <select id="model" value={customModel || (model !== '' && !modelLists[engine]?.models.some((m) => m.id === model)) ? '__custom__' : model} disabled={active || busy} onchange={(e) => { customModel = e.currentTarget.value === '__custom__'; if (!customModel) changeModel(e.currentTarget.value); }}>
                   <option value="">{engine === 'provider' ? 'Profile default · ' + (selectedProvider?.model ?? 'select a profile') : 'Default · engine chooses'}</option>
                   {#each modelLists[engine]?.models.filter((m) => m.id !== '') ?? [] as option}<option value={option.id}>{option.name}</option>{/each}
                   <option value="__custom__">Custom model ID</option>
                 </select>
-                <input bind:this={customModel} aria-label="Custom model ID" placeholder="Custom model ID (or leave blank for default)" value={model} oninput={(e) => changeModel(e.currentTarget.value)} disabled={active || busy} maxlength="128" spellcheck={false} autocapitalize="none" />
+                {#if customModel || (model && !modelLists[engine]?.models.some((m) => m.id === model))}<input aria-label="Custom model ID" placeholder="Custom model ID (or leave blank for default)" value={model} oninput={(e) => changeModel(e.currentTarget.value)} disabled={active || busy} maxlength="128" spellcheck={false} autocapitalize="none" />{/if}
                 {#if engine !== 'provider'}<button type="button" disabled={modelLoading[engine]} onclick={() => { if (engine !== 'demo') void loadModels(engine); }}>{modelLoading[engine] ? 'Loading…' : 'Refresh models'}</button>{/if}
               </div>
               <small class="engine-hint">{engine === 'provider' ? 'Blank uses the profile model. A custom ID overrides it for this session only. No connection or model discovery is performed.' : engine === 'codex' ? 'Models and reasoning levels come from the installed Codex CLI. Default uses its configuration.' : engine === 'agy' ? 'Model options come from live AGY discovery only; no static AGY model IDs are assumed.' : 'Documented Claude models and aliases. Account access is checked by the engine; custom model IDs are supported.'}</small>
@@ -483,8 +523,13 @@
               {#if modelLists[engine]?.error}<small class="engine-hint" role="status">Model discovery unavailable. Refresh models or enter a custom model ID; the engine will verify access.</small>{/if}
               {#if modelError}<small class="event-error" role="alert">{modelError}</small>{/if}
             {/if}
-            {#if engine === 'agy' && agy?.installed}<small class="engine-hint">AGY is installed; authentication is unknown. Sending is enabled. If login is needed, run <code>agy</code> in your own terminal and complete its official login flow, then recheck Settings.</small>{/if}
-            {#if !ready}<small class="engine-hint">{engine === 'cli' ? 'Local CLI needs installation or terminal login.' : engine === 'agy' ? 'AGY needs installation on the backend machine.' : engine === 'codex' ? 'Codex needs installation or terminal login: codex login.' : engine === 'provider' ? 'Select a configured profile and install its corresponding CLI.' : 'Optional API / SDK mode needs configuration.'} <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Open settings</button> Or select Demo for a simulation.</small>{:else if engine === 'cli' && cli?.authenticated === null}<small class="engine-hint">CLI authentication could not be verified. Sending is enabled; the CLI will decide whether login is required. Recheck in Settings.</small>{/if}
+                  </section>
+                {/if}
+              </details>
+              <div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready || !!modelError}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div>
+            </div>
+            {#if configOpen && engine === 'agy' && agy?.installed}<small class="engine-hint">AGY is installed; authentication is unknown. Sending is enabled. If login is needed, run <code>agy</code> in your own terminal and complete its official login flow, then recheck Settings.</small>{/if}
+            {#if !ready}<small class="engine-hint">{engine === 'cli' ? 'Local CLI needs installation or terminal login.' : engine === 'agy' ? 'AGY needs installation on the backend machine.' : engine === 'codex' ? 'Codex needs installation or terminal login: codex login.' : engine === 'provider' ? 'Select a configured profile and install its corresponding CLI.' : 'Optional API / SDK mode needs configuration.'} <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Open settings</button> Or select Demo for a simulation.</small>{:else if configOpen && engine === 'cli' && cli?.authenticated === null}<small class="engine-hint">CLI authentication could not be verified. Sending is enabled; the CLI will decide whether login is required. Recheck in Settings.</small>{/if}
           </form>
         </section>
         {#if reviewOpen}<aside class="review-panel" aria-label="Git review"><div class="review-heading"><h2>Working tree</h2><button class="quiet" disabled={reviewLoading} onclick={loadReview}>Refresh</button><button class="quiet" aria-label="Close review" onclick={() => reviewOpen = false}>×</button></div><p class="review-warning">Raw repository diff. The baseline may include existing changes; this view does not attribute changes to this session.</p>{#if reviewLoading}<p class="muted">Reading git changes…</p>{:else if reviewError}<p class="event-error" role="alert">{reviewError}</p>{:else if review}<dl><dt>Baseline</dt><dd>{review.baseline}</dd><dt>Current</dt><dd>{review.current}</dd></dl><h3>Raw diff</h3><pre class="diff">{review.diff || 'No tracked changes reported.'}</pre><h3>Untracked files</h3>{#if review.untracked.length}<ul>{#each review.untracked as file}<li><code>{file}</code></li>{/each}</ul>{:else}<p class="muted">No untracked files reported.</p>{/if}{/if}</aside>{/if}

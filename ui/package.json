@@ -8,8 +8,8 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "node --test src/lib/logic.test.mjs"
+    "test": "node --test src/lib/*.test.mjs"
   },
-  "dependencies": { "svelte": "^5.0.0" },
-  "devDependencies": { "@sveltejs/vite-plugin-svelte": "^5.0.0", "@tsconfig/svelte": "^5.0.0", "svelte-check": "^4.0.0", "typescript": "^5.7.0", "vite": "^6.0.0" }
+  "dependencies": { "markdown-it": "14.2.0", "svelte": "^5.0.0" },
+  "devDependencies": { "@sveltejs/vite-plugin-svelte": "^5.0.0", "@tsconfig/svelte": "^5.0.0", "@types/markdown-it": "14.1.2", "svelte-check": "^4.0.0", "typescript": "^5.7.0", "vite": "^6.0.0" }
 }

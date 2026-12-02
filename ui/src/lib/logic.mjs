@@ -1,36 +1,27 @@
-/** Safe block-only markdown: content always stays text, never HTML.
- * @param {string} text
+/** Append an ascending event batch, preserving identities of unchanged messages.
+ * @template {{id:number,kind:string,payload:Record<string,any>}} T
+ * @param {T[]} result @param {T[]} events @param {number} [after]
  */
-export function markdownBlocks(text) {
-  /** @type {{code:boolean, language:string, text:string}[]} */
-  const blocks = [];
-  let code = false;
-  let language = '';
-  // A line scanner also handles an unfinished streaming fence.
-  let buffer = '';
-  for (const line of text.split('\n')) {
-    if (line.startsWith('```')) {
-      if (buffer) blocks.push({ code, language, text: buffer.replace(/\n$/, '') });
-      buffer = '';
-      code = !code;
-      language = code ? line.slice(3).trim() : '';
-    } else buffer += line + '\n';
-  }
-  if (buffer) blocks.push({ code, language, text: buffer.replace(/\n$/, '') });
-  return blocks;
-}
-
-/** @param {{id:number,kind:string,payload:any}[]} events */
-export function messages(events) {
-  /** @type {{id:number,kind:string,payload:any}[]} */
-  const result = [];
+export function appendMessages(result, events, after = 0) {
+  let text = '';
   for (const event of events) {
-    const previous = result.at(-1);
-    if (event.kind === 'text' && previous?.kind === 'text') {
-      previous.payload.text += String(event.payload.text ?? '');
-    } else result.push({ ...event, payload: { ...event.payload } });
+    if (event.id <= after) continue;
+    after = event.id;
+    if (event.kind === 'text' && result.at(-1)?.kind === 'text') {
+      text += String(event.payload.text ?? '');
+    } else {
+      flush();
+      result.push(event);
+    }
   }
-  return result;
+  flush();
+  return after;
+
+  function flush() {
+    const tail = result.at(-1);
+    if (text && tail) result[result.length - 1] = { ...tail, payload: { ...tail.payload, text: String(tail.payload.text ?? '') + text } };
+    text = '';
+  }
 }
 
 /** Serializes writes per session so a slow old save cannot overwrite a newer draft.

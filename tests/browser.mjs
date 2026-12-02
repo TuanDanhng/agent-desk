@@ -26,6 +26,17 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(url).origin });
+  await page.route('**/api/sessions/*/events?after=*', async (route) => {
+    const response = await route.fetch();
+    const events = await response.json();
+    for (const event of events) {
+      if (event.kind === 'text' && event.payload.text?.includes('Demo inspection denied')) {
+        event.payload.text += '\n\n## Example output\n\n- First step\n- Second step\n\n```js\nconst answer = 42;\n```';
+      }
+    }
+    await route.fulfill({ response, json: events });
+  });
   await page.goto(url);
   await page.getByRole('button', { name: 'Settings', exact: true }).waitFor();
   if (await page.getByRole('dialog').isVisible()) {
@@ -41,18 +52,30 @@ try {
   await page.getByRole('button', { name: '+ New task', exact: true }).click();
   await page.getByLabel('Task title').fill('Verify local workflow');
   await page.getByRole('button', { name: 'Create task', exact: true }).click();
+  const config = page.locator('summary[aria-label="Configure agent, model and reasoning"]');
+  assert.equal(await page.getByLabel('Engine', { exact: true }).count(), 0);
+  await config.click();
   await page.getByLabel('Engine', { exact: true }).selectOption('cli');
   await page.getByLabel('Model', { exact: true }).selectOption('claude-opus-5-5');
   await page.getByLabel('Reasoning', { exact: true }).selectOption('medium');
   await page.getByLabel('Model', { exact: true }).selectOption('claude-opus-4-6');
   assert.equal(await page.getByLabel('Reasoning', { exact: true }).inputValue(), '');
   assert.equal(await page.locator('#effort option[value="xhigh"]').count(), 0);
+  assert.match(await config.innerText(), /Opus 4\.6/);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getByLabel('Engine', { exact: true }).count(), 0);
+  await config.click();
   await page.getByLabel('Engine', { exact: true }).selectOption('demo');
+  await page.keyboard.press('Escape');
   const input = page.getByLabel('Message for this session');
   await input.fill('Xin chào, kiểm tra phê duyệt 🧪');
   await page.getByRole('button', { name: 'Send ↑', exact: true }).click();
   await page.getByRole('button', { name: 'Deny', exact: true }).click();
   await page.getByText('Turn complete', { exact: true }).waitFor();
+  await page.getByRole('heading', { name: 'Example output' }).waitFor();
+  await page.getByRole('button', { name: 'Copy code block 1' }).click();
+  await page.getByText('Code copied to the clipboard.', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'const answer = 42;\n');
   await page.getByRole('button', { name: 'Review changes', exact: true }).click();
   await page.getByRole('heading', { name: 'Working tree' }).waitFor();
   await input.fill('Bản nháp được giữ lại');
@@ -66,9 +89,10 @@ try {
   await page.getByLabel('Message for this session').waitFor();
   await page.getByText('Turn complete', { exact: true }).waitFor();
   assert.equal(await page.getByLabel('Message for this session').inputValue(), 'Bản nháp được giữ lại');
-  await page.getByLabel('Engine', { exact: true }).selectOption('demo');
   await page.screenshot({ path: process.env.AGENT_DESK_SCREENSHOT || '/tmp/agent-desk-desktop.png', fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await config.click();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await page.screenshot({ path: '/tmp/agent-desk-mobile.png', fullPage: true });
   assert.deepEqual(errors, []);

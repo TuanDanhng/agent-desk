@@ -246,7 +246,10 @@ impl Stream {
                 !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
             })
         {
-            events.push(("system", json!({"text":format!("Model: {model}")})));
+            events.push((
+                "system",
+                json!({"text":format!("Model: {model}"),"model":model}),
+            ));
         }
         if m["type"] == "stream_event"
             && m["event"]["type"] == "content_block_delta"
@@ -565,7 +568,10 @@ mod tests {
         let mut s = Stream::default();
         assert_eq!(
             s.event(&json!({"type":"system","subtype":"init","model":"claude-custom"})),
-            vec![("system", json!({"text":"Model: claude-custom"}))]
+            vec![(
+                "system",
+                json!({"text":"Model: claude-custom","model":"claude-custom"})
+            )]
         );
         for model in [
             json!(null),
