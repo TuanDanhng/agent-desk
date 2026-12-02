@@ -116,6 +116,7 @@ def credentials(lib, root, secret_service, version):
         missing = subprocess.run(lookup, text=True, capture_output=True, timeout=10)
         assert missing.returncode == 1 and not missing.stdout, "Keyring item not removed"
     legacy.write_text("legacy-test-not-a-real-key")
+    legacy.chmod(0o600)
     with backend(lib, root, True, version) as api:
         settings = api("settings")
         assert settings["legacy_key_file"] and not settings["api_key_configured"]
