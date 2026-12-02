@@ -15,6 +15,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+        env:
+          AGENT_DESK_CREDENTIAL_STORE: environment
       - run: cargo build --locked
       - run: python3 -I tests/smoke.py
   javascript:

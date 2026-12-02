@@ -23,7 +23,7 @@ class WorkspaceSmokeTest(unittest.TestCase):
 
             def start():
                 nonlocal process, address, token
-                env = dict(os.environ, AGENT_DESK_DATA=data, AGENT_DESK_PORT="0")
+                env = dict(os.environ, AGENT_DESK_DATA=data, AGENT_DESK_PORT="0", AGENT_DESK_CREDENTIAL_STORE="environment")
                 process = subprocess.Popen([str(BINARY)], env=env, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, text=True)
                 lines = queue.Queue()
@@ -62,10 +62,11 @@ class WorkspaceSmokeTest(unittest.TestCase):
                     urllib.request.urlopen(address + "/api/state")
                 self.assertEqual(denied.exception.code, 401)
                 self.assertIn("log_directory", api("/settings"))
-                api("/settings", "PUT", {"api_key": "synthetic-key-do-not-log"})
-                self.assertTrue(api("/settings")["api_key_configured"])
+                self.assertEqual(api("/settings")["credential_store"], "environment")
+                with self.assertRaises(urllib.error.HTTPError):
+                    api("/settings", "PUT", {"api_key": "synthetic-key-do-not-log"})
+                self.assertFalse(Path(data, "api-key").exists())
                 self.assertNotIn("synthetic-key", json.dumps(api("/settings")))
-                api("/settings", "PUT", {"api_key": ""})
                 p = api("/projects", "POST", {"path": project})
                 created = api("/tasks", "POST", {"project_id": p["id"], "title": "Kiểm tra tiếng Việt"})
                 sid = created["session"]["id"]

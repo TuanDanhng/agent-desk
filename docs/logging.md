@@ -17,7 +17,7 @@ Agent Desk writes structured JSON Lines under the workspace data directory:
 
 Logs rotate daily and retain at most seven files. The data/log directories are restricted to the current OS user on Unix. Application logs intentionally exclude authorization headers, API keys, access-token URLs, message text, tool inputs, and tool output. Engine stderr is not copied into diagnostic logs because it can contain sensitive content.
 
-Conversation content and tool output are stored separately in SQLite to support session history. That database and the optional saved API-key file are **not encrypted**. The key file uses Unix mode `0600`; it is not a system keyring. Protect the data volume and do not share it as a diagnostic bundle.
+Conversation content and tool output are stored separately in SQLite to support session history. That conversation database is **not encrypted**. Desktop API keys are saved separately through the OS Secret Service/keyring, with no app plaintext fallback. The keyring's at-rest protection and unlocking follow the operating system's configuration. Docker keys are supplied at runtime through environment or a protected secret file; they are not persisted in the app database. Version 0.1.0 plaintext key files are detected but not loaded; explicit successful migration removes the old file. Protect the data volume and do not share it as a diagnostic bundle.
 
 ## Troubleshooting
 

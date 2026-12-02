@@ -1,7 +1,63 @@
 // @ts-nocheck
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { markdownBlocks, messages, draftWriter, isSendShortcut } from './logic.mjs';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+import { markdownBlocks, messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials } from './logic.mjs';
+
+test('credential controls require an available desktop keyring; migration also requires a legacy file', () => {
+  assert.equal(canManageCredentials(null), false);
+  assert.equal(canMigrateCredentials(null), false);
+  for (const credential_store of ['keyring', 'environment']) {
+    for (const keyring_available of [false, true]) {
+      for (const legacy_key_file of [false, true]) {
+        const settings = { credential_store, keyring_available, legacy_key_file };
+        const editable = credential_store === 'keyring' && keyring_available;
+        assert.equal(canManageCredentials(settings), editable);
+        assert.equal(canMigrateCredentials(settings), editable && legacy_key_file);
+      }
+    }
+  }
+});
+
+test('settings API sends explicit migration only and never exposes credential error bodies', async () => {
+  const source = readFileSync(new URL('./api.ts', import.meta.url), 'utf8');
+  const js = ts.transpile(source.replace('import.meta.env.VITE_API_BASE', 'undefined'), { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 });
+  const original = Object.fromEntries(['window', 'location', 'sessionStorage', 'fetch'].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  const calls = [];
+  let fail = false;
+  try {
+    globalThis.window = {};
+    globalThis.location = { origin: 'http://localhost', hash: '' };
+    globalThis.sessionStorage = { getItem: () => null, setItem: () => assert.fail('must not store API keys') };
+    globalThis.fetch = async (url, options) => {
+      calls.push({ url, ...options });
+      return new Response(fail ? 'secret-must-not-be-shown' : null, { status: fail ? 500 : 204 });
+    };
+    const { api } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+    await api.settings();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'GET');
+    await api.migrateSettings();
+    assert.equal(calls[1].url, 'http://localhost/api/settings/migrate');
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(calls[1].body, '{}');
+    await api.saveSettings('test-key');
+    assert.equal(calls[2].method, 'PUT');
+    assert.deepEqual(JSON.parse(calls[2].body), { api_key: 'test-key' });
+    await api.saveSettings('');
+    assert.deepEqual(JSON.parse(calls[3].body), { api_key: '' });
+    fail = true;
+    for (const operation of [() => api.settings(), () => api.saveSettings('test-key'), () => api.migrateSettings()]) {
+      await assert.rejects(operation(), (error) => !error.message.includes('secret-must-not-be-shown'));
+    }
+  } finally {
+    for (const [name, descriptor] of Object.entries(original)) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
+});
 
 test('markdown keeps HTML as text and supports incomplete streaming fences', () => {
   const blocks = markdownBlocks('<script>alert(1)</script>\n```ts\nconst x = 1;');

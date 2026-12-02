@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { api } from './lib/api';
   import type { State, Event, Health, Settings, Review, Task } from './lib/types';
-  import { messages, draftWriter, isSendShortcut } from './lib/logic.mjs';
+  import { messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials } from './lib/logic.mjs';
   import Markdown from './Markdown.svelte';
 
   let state: State = { projects: [], tasks: [], sessions: [] };
@@ -107,23 +107,44 @@
     finally { settingsLoading = false; }
   }
   async function saveSettings(remove = false) {
-    if (settingsSaving || settingsLoading || (!remove && !apiKey.trim())) return;
+    if (settingsSaving || settingsLoading || !canManageCredentials(settings) || (!remove && !apiKey.trim())) return;
+    const key = remove ? '' : apiKey.trim();
+    apiKey = '';
     settingsSaving = true; settingsError = ''; settingsNotice = '';
     let saved = false;
     try {
-      await api.saveSettings(remove ? '' : apiKey.trim());
+      await api.saveSettings(key);
       saved = true;
       apiKey = '';
       const [nextSettings, nextHealth] = await Promise.all([api.settings(), api.health()]);
       settings = nextSettings; health = nextHealth;
       if (!remove && nextHealth.engine_available) engine = 'claude';
       settingsNotice = remove
-        ? 'Saved key removed. An environment key may still keep Claude available.'
-        : nextHealth.engine_available ? 'API key saved. Claude is ready to use.' : 'API key saved. Claude is not ready yet; check the engine status below.';
+        ? 'System keyring key removed. Any detected legacy plaintext file is not migrated by this action.'
+        : nextHealth.engine_available ? 'API key saved in the system keyring. Claude is ready to use.' : 'API key saved in the system keyring. Claude is not ready yet; check the engine status below.';
     } catch {
       settingsError = saved
         ? 'Settings were saved, but the status could not be refreshed. Reopen settings to check the connection.'
-        : 'Could not save settings. Check the backend connection and try again.';
+        : 'Could not update the system keyring. It may need unlocking; check your desktop Secret Service and try again. There is no plaintext fallback. Any legacy key file is preserved.';
+    } finally { apiKey = ''; settingsSaving = false; }
+  }
+  async function migrateSettings() {
+    if (settingsSaving || settingsLoading || !canMigrateCredentials(settings)) return;
+    settingsSaving = true; settingsError = ''; settingsNotice = ''; apiKey = '';
+    let migrated = false;
+    try {
+      await api.migrateSettings();
+      migrated = true;
+      const [nextSettings, nextHealth] = await Promise.all([api.settings(), api.health()]);
+      settings = nextSettings; health = nextHealth;
+      if (nextHealth.engine_available) engine = 'claude';
+      settingsNotice = nextSettings.legacy_key_file
+        ? 'The key was copied to the system keyring, but a legacy plaintext file is still detected. It has not been fully removed.'
+        : 'Legacy key migrated to the system keyring and the old plaintext file removed.';
+    } catch {
+      settingsError = migrated
+        ? 'Migration completed, but its status could not be refreshed. Reopen settings to verify whether the legacy plaintext file remains.'
+        : 'Migration failed. The old plaintext key file is preserved. Unlock your desktop keyring or check Secret Service, then retry; no plaintext fallback is used.';
     } finally { apiKey = ''; settingsSaving = false; }
   }
   function choose(id: string) {
@@ -325,21 +346,30 @@
 <dialog class="settings-dialog" bind:this={settingsDialog} aria-labelledby="settings-title" aria-describedby="settings-description" oncancel={(e) => { if (settingsSaving) e.preventDefault(); }} onclose={() => { apiKey = ''; }}>
   <form onsubmit={(e) => { e.preventDefault(); void saveSettings(); }}>
     <div class="dialog-heading"><h2 id="settings-title">Connect your workspace</h2><button type="button" class="quiet" disabled={settingsSaving} aria-label="Close settings" onclick={() => settingsDialog.close()}>×</button></div>
-    <p id="settings-description" class="muted">Use your Anthropic API key to run Claude. You can configure it here without opening a terminal.</p>
+    <p id="settings-description" class="muted">Use your Anthropic API key to run Claude. Desktop keys are saved by your system keyring using Secret Service. Docker credentials are configured on the backend, not in the browser.</p>
     {#if settingsLoading}<p class="muted" role="status">Loading engine settings…</p>{/if}
     {#if settings}
       <div class="settings-status"><span class="status-dot" class:running={health?.engine_available}></span><strong>{health?.engine_available ? 'Claude is ready' : 'Claude needs setup'}</strong><span>{settings.api_key_configured ? 'API key configured' : 'No API key configured'}</span></div>
       {#if !settings.bridge_installed}<p class="event-error">The Claude engine bridge is missing from this installation. An API key alone will not enable Claude. Repair or reinstall Agent Desk.</p>{/if}
     {/if}
-    <label for="api-key">Anthropic API key</label>
-    <input id="api-key" name="api-key" type="password" bind:value={apiKey} autocomplete="off" autocapitalize="none" spellcheck={false} aria-describedby="key-storage-warning key-help" placeholder="Enter your API key" disabled={settingsSaving || settingsLoading || !settings} />
-    <p id="key-help" class="muted settings-help">{settings?.api_key_configured ? 'A key is already configured. Enter a new key to replace the saved key.' : 'Your key is never displayed or stored in browser storage.'} API usage is billed to your Anthropic account.</p>
-    <p id="key-storage-warning" class="storage-warning"><strong>Local plaintext storage</strong>The backend saves this key in a local file with owner-only permissions (0600). It is not encrypted and does not use your system keyring. Only save a key on a machine you trust.</p>
-    <p class="muted settings-help">Removing the saved key does not remove an environment key. Claude may remain available if one is configured.</p>
+    {#if settings?.credential_store === 'environment'}
+      <div id="key-storage-help" class="storage-warning"><strong>Environment / Docker mode</strong>Configure <code>ANTHROPIC_API_KEY</code> or <code>ANTHROPIC_API_KEY_FILE=/run/secrets/anthropic_api_key</code> on the backend. To remove a key, update that environment variable or secret file and restart the backend. Keys cannot be saved or removed here; do not enter them in the browser.</div>
+    {:else}
+      <label for="api-key">Anthropic API key</label>
+      <input id="api-key" name="api-key" type="password" bind:value={apiKey} autocomplete="off" autocapitalize="none" spellcheck={false} aria-describedby="key-storage-help key-help" placeholder="Enter your API key" disabled={settingsSaving || settingsLoading || !canManageCredentials(settings)} />
+      <p id="key-storage-help" class="muted settings-help">Saved by your desktop system keyring through Secret Service. Your keyring may prompt you to unlock it. There is no plaintext-file fallback.</p>
+      {#if settings && !settings.keyring_available}<p class="storage-warning" role="status"><strong>System keyring unavailable</strong>Unlock or enable your desktop Secret Service and reopen settings. Saving, removing and migrating keys are disabled until the keyring is available.</p>{/if}
+    {/if}
+    <p id="key-help" class="muted settings-help">Saved credentials are never returned to this page or stored in browser storage. API usage is billed to your Anthropic account.</p>
+    {#if settings?.legacy_key_file}
+      <div class="storage-warning" role="status"><strong>Legacy plaintext key file detected</strong>An old plaintext key file is still present. It is not migrated automatically. Migration copies the key to your system keyring and removes the old file only after success. If migration fails, the old file is preserved.
+        {#if canMigrateCredentials(settings)}<button type="button" disabled={settingsSaving || settingsLoading} onclick={() => { void migrateSettings(); }}>Migrate legacy key to keyring</button>{:else}<p>Migration requires desktop keyring mode with an available system keyring.</p>{/if}
+      </div>
+    {/if}
     {#if settings}<div class="settings-logs"><span>Diagnostic logs</span><code>{settings.log_directory}</code></div>{/if}
     {#if settingsError}<p class="event-error" role="alert">{settingsError}</p>{#if !settings}<button type="button" disabled={settingsLoading || settingsSaving} onclick={() => { void loadSettings(); }}>Retry connection</button>{/if}{/if}
     {#if settingsNotice}<p class="settings-success" role="status">{settingsNotice}</p>{/if}
-    <div class="dialog-actions settings-actions"><button type="button" disabled={settingsSaving || settingsLoading || !settings} onclick={() => { void saveSettings(true); }}>Remove saved key</button><button type="button" disabled={settingsSaving} onclick={() => settingsDialog.close()}>Done</button><button class="primary" type="submit" disabled={settingsSaving || settingsLoading || !settings || !apiKey.trim()}>{settingsSaving ? 'Saving…' : 'Save key'}</button></div>
+    <div class="dialog-actions settings-actions">{#if settings?.credential_store !== 'environment'}<button type="button" disabled={settingsSaving || settingsLoading || !canManageCredentials(settings)} onclick={() => { void saveSettings(true); }}>Remove keyring key</button>{/if}<button type="button" disabled={settingsSaving} onclick={() => settingsDialog.close()}>Done</button>{#if settings?.credential_store !== 'environment'}<button class="primary" type="submit" disabled={settingsSaving || settingsLoading || !canManageCredentials(settings) || !apiKey.trim()}>{settingsSaving ? 'Updating…' : 'Save key'}</button>{/if}</div>
   </form>
 </dialog>
 

@@ -32,7 +32,7 @@ End users do not need npm, Rust, or a source build.
 - **Ubuntu 24.04 amd64 desktop:** download the `.deb` from [Releases](https://github.com/TuanDanhng/agent-desk/releases), install it, and launch **Agent Desk** from Applications. See [Ubuntu installation](docs/ubuntu.md). A package is available only after its release build and installation checks pass.
 - **Docker:** use the container distribution with a persistent data volume and an explicitly mounted project folder. See [Docker guide](docs/docker.md). Tools run inside the container, not directly on the host.
 
-Open **Settings** to configure a provider API key. It is stored locally with Unix mode `0600`, not encrypted or in a keyring. No key is sent back to the browser. Model requests are billed by the provider. Demo remains available for checking the interface without model calls.
+On Ubuntu, open **Settings** to save a provider API key in the OS Secret Service/GNOME Keyring. There is no plaintext-file fallback: if the keyring is unavailable or locked, the app reports it. The key is never returned to the browser. Docker uses runtime environment or mounted secret credentials instead of desktop keyring storage. Model requests are billed by the provider; demo remains optional.
 
 Application logs rotate daily, retain seven files, and omit credentials, prompts, and tool payloads. See [logging and troubleshooting](docs/logging.md).
 
@@ -123,7 +123,9 @@ Local database data includes prompts, tool requests, and outputs in plaintext. U
 | `AGENT_DESK_BRIDGE` | Source checkout's `bridge/src/index.mjs` | SDK bridge entry point |
 | `AGENT_DESK_NODE` | `node` | Packaged bridge runtime executable |
 | `AGENT_DESK_BIND` | `127.0.0.1` | Explicit `0.0.0.0` is reserved for container networking |
-| `ANTHROPIC_API_KEY` | Unset | Environment fallback when no key is saved in Settings |
+| `AGENT_DESK_CREDENTIAL_STORE` | `keyring` | Docker sets `environment` to disable persistent credential writes |
+| `ANTHROPIC_API_KEY` | Unset | Runtime environment fallback |
+| `ANTHROPIC_API_KEY_FILE` | Unset | Protected regular file containing a runtime key (0400/0600) |
 
 Developer binaries default to paths in their build checkout. The Ubuntu package and Docker image configure installed resource paths automatically.
 

@@ -76,6 +76,7 @@ fn router(app: App, ui: PathBuf) -> Router {
         .route("/health", get(health))
         .route("/state", get(state))
         .route("/settings", get(get_settings).put(save_settings))
+        .route("/settings/migrate", post(migrate_settings))
         .route("/projects", post(project))
         .route("/tasks", post(task))
         .route("/tasks/{id}/status", post(task_status))
@@ -100,8 +101,10 @@ async fn health(State(a): State<App>) -> Json<Value> {
     )
 }
 async fn get_settings(State(a): State<App>) -> Json<Value> {
+    let settings = a.settings.clone();
+    let _ = tokio::task::spawn_blocking(move || settings.refresh_keyring()).await;
     Json(
-        json!({"api_key_configured":a.settings.key().is_some(),"bridge_installed":settings::Settings::bridge_installed(&a.bridge_path),"log_directory":a.settings.data.join("logs").to_string_lossy()}),
+        json!({"api_key_configured":a.settings.key().is_some(),"bridge_installed":settings::Settings::bridge_installed(&a.bridge_path),"log_directory":a.settings.data.join("logs").to_string_lossy(),"credential_store":a.settings.credential_store(),"keyring_available":a.settings.keyring_available(),"legacy_key_file":a.settings.legacy_key_file()}),
     )
 }
 #[derive(Deserialize)]
@@ -119,6 +122,18 @@ async fn save_settings(
     tracing::info!(
         event = "settings_updated",
         "Engine credentials updated; value omitted"
+    );
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn migrate_settings(State(a): State<App>) -> Result<Json<Value>> {
+    let settings = a.settings.clone();
+    tokio::task::spawn_blocking(move || settings.migrate_legacy_key())
+        .await
+        .map_err(|e| e.to_string())??;
+    tracing::info!(
+        event = "credentials_migrated",
+        "Legacy key migrated to OS credential storage; value omitted"
     );
     Ok(Json(json!({"ok":true})))
 }

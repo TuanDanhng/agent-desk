@@ -47,6 +47,16 @@ export function draftWriter(save) {
   };
 }
 
+/** @param {import('./types').Settings | null} settings */
+export function canManageCredentials(settings) {
+  return settings?.credential_store === 'keyring' && settings.keyring_available;
+}
+
+/** @param {import('./types').Settings | null} settings */
+export function canMigrateCredentials(settings) {
+  return !!(canManageCredentials(settings) && settings?.legacy_key_file);
+}
+
 /** @param {KeyboardEvent} event */
 export function isSendShortcut(event) {
   return event.key === 'Enter' && event.ctrlKey && !event.isComposing && event.keyCode !== 229;
