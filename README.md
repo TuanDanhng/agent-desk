@@ -4,7 +4,7 @@
 
 A local-first workspace for coding-agent tasks, conversations, approvals, and Git review.
 
-**Status: early alpha.** The Rust backend, browser workflow, and Docker lifecycle have been tested. Ubuntu 24.04 amd64 packages bundle the desktop, backend, frontend, and engine runtime. Release assets are published only after package checks; see release notes for the exact verification scope. The Claude bridge has offline lifecycle tests, but authenticated model execution is not yet end-to-end verified.
+**Version 0.2.0 · early alpha.** The primary engine is your locally installed Claude Code CLI; the API / SDK engine remains optional. Ubuntu 24.04 amd64 packages bundle the desktop, backend, frontend, and optional SDK runtime, but not a host CLI installation or login. Release assets are published only after package checks; see release notes for the exact verification scope. CLI and SDK lifecycle tests run offline; real-user authentication and paid model execution are not end-to-end verified.
 
 ![Agent Desk workspace in deterministic demo mode](docs/workspace.png)
 
@@ -32,7 +32,9 @@ End users do not need npm, Rust, or a source build.
 - **Ubuntu 24.04 amd64 desktop:** download the `.deb` from [Releases](https://github.com/TuanDanhng/agent-desk/releases), install it, and launch **Agent Desk** from Applications. See [Ubuntu installation](docs/ubuntu.md). A package is available only after its release build and installation checks pass.
 - **Docker:** use the container distribution with a persistent data volume and an explicitly mounted project folder. See [Docker guide](docs/docker.md). Tools run inside the container, not directly on the host.
 
-On Ubuntu, open **Settings** to save a provider API key in the OS Secret Service/GNOME Keyring. There is no plaintext-file fallback: if the keyring is unavailable or locked, the app reports it. The key is never returned to the browser. Docker uses runtime environment or mounted secret credentials instead of desktop keyring storage. Model requests are billed by the provider; demo remains optional.
+**Local Claude CLI is the primary engine.** Install the official Claude Code CLI and run `claude auth login` in a terminal outside the app once. Agent Desk detects `~/.local/bin/claude` or `PATH`; an absolute `AGENT_DESK_CLAUDE_BIN` override is available. The CLI controls authentication and account access; no API key is required by Agent Desk for local mode. See [local CLI setup and permissions](docs/local-cli.md).
+
+**Claude API / SDK is optional.** On Ubuntu, Settings can save its API key in the OS Secret Service/GNOME Keyring, with no plaintext-file fallback. Docker uses runtime environment or mounted secret credentials instead of desktop keyring storage. API requests may incur provider charges. Demo remains available without credentials.
 
 Application logs rotate daily, retain seven files, and omit credentials, prompts, and tool payloads. See [logging and troubleshooting](docs/logging.md).
 
@@ -55,7 +57,15 @@ Open the `AGENT_DESK_URL` printed at startup. It contains a local access token: 
 
 The demo makes no network model calls, runs no inspection commands, and modifies no project files. It exercises the application's event and approval flow.
 
-## Claude engine
+## Claude engines
+
+### Local Claude CLI (default)
+
+Install the [official Claude Code CLI](https://code.claude.com/docs/en/setup), run `claude auth login` outside Agent Desk, then select **Local Claude Code CLI** in the composer. Rust launches the installed executable directly, with normal CLI configuration and authentication; it does not use `--bare` or read/copy login tokens. The CLI decides account access and billing. A claude.ai subscription does not by itself establish entitlement for third-party use.
+
+Only sessions created by this application are managed; it does not attach to arbitrary terminal sessions. Local mode uses manual permissions with noninteractive prompts: unresolved approvals are denied, not bypassed. GUI permission cards are available only in SDK mode. See [local CLI setup](docs/local-cli.md) for discovery, permissions, and Docker limitations. `GET /api/cli/status` reports executable availability through the authenticated local API, not proof of model access.
+
+### Claude API / SDK (optional)
 
 ```bash
 npm --prefix bridge ci
@@ -63,11 +73,9 @@ export ANTHROPIC_API_KEY='your-api-key'
 cargo run --locked
 ```
 
-Select **Claude** in the composer after configuring a key in Settings or through the environment. API usage is billed by the provider. Keep credentials outside the repository. Subscription login reuse is not provided.
+Select **API / SDK** after configuring its key in Settings or through the environment. API usage is billed by the provider. Keep credentials outside the repository.
 
-The bridge uses the official Claude Agent SDK in a small Node.js process. Rust owns storage, task state, process supervision, and the local HTTP API. The bridge uses documented SDK permissions and resume support, not terminal scraping. See [bridge/README.md](bridge/README.md).
-
-Only sessions created by this application are managed. It does not attach to arbitrary running terminal sessions. Permission cards appear for requests the SDK sends to its approval callback; they are not a promise that every read or tool call requires approval. AskUserQuestion input editing is not supported by the boolean approval protocol yet.
+The optional bridge uses the official Claude Agent SDK in a small Node.js process. Rust owns storage, task state, process supervision, and the local HTTP API. The bridge uses documented SDK permissions and resume support, not terminal scraping. See [bridge/README.md](bridge/README.md). Permission cards appear for requests the SDK sends to its approval callback, not necessarily every read or tool call. AskUserQuestion input editing is not supported by the boolean approval protocol yet.
 
 ## Desktop shell
 
@@ -103,8 +111,8 @@ Browser checks cover project/task creation, a demo denial, review, draft persist
 Svelte / TypeScript UI
         │ authenticated loopback HTTP
 Rust / Tokio / Axum ─── SQLite
-        │ JSONL child process
-Official Agent SDK bridge ─── local tools + provider API
+        ├── Installed Claude CLI ─── normal CLI config/auth + local tools
+        └── Optional Agent SDK bridge ─── local tools + provider API
 ```
 
 The server defaults to `127.0.0.1`; Docker explicitly binds inside its container and publishes only to host loopback. It is not intended for remote access. A per-launch bearer token protects API routes. HTTP responses include a restrictive content-security policy; conversation HTML is not executed. The optional desktop shell grants no custom IPC commands.
@@ -122,6 +130,7 @@ Local database data includes prompts, tool requests, and outputs in plaintext. U
 | `AGENT_DESK_UI` | Source checkout's `ui/dist` | Built frontend directory |
 | `AGENT_DESK_BRIDGE` | Source checkout's `bridge/src/index.mjs` | SDK bridge entry point |
 | `AGENT_DESK_NODE` | `node` | Packaged bridge runtime executable |
+| `AGENT_DESK_CLAUDE_BIN` | `~/.local/bin/claude`, then `PATH` | Absolute installed CLI executable override |
 | `AGENT_DESK_BIND` | `127.0.0.1` | Explicit `0.0.0.0` is reserved for container networking |
 | `AGENT_DESK_CREDENTIAL_STORE` | `keyring` | Docker sets `environment` to disable persistent credential writes |
 | `ANTHROPIC_API_KEY` | Unset | Runtime environment fallback |

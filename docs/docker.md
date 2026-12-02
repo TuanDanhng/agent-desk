@@ -4,6 +4,10 @@ Ubuntu is the primary Docker host. Install Docker Engine and the Docker Compose 
 
 You do **not** need Rust, Node.js, or npm on the host. The multi-stage Dockerfile builds the UI and a Rust release binary, installs the bridge's locked production dependencies (including the official SDK's platform-specific CLI), and packages Node.js 22 in the runtime image. Internet access is needed for the initial build. Linux amd64 and arm64 are the intended image architectures; each must be built/tested on its target architecture.
 
+## Local CLI versus container engine
+
+For the **installed host Claude CLI** workflow in Agent Desk 0.2.0, use the Ubuntu desktop package. A container does not automatically connect to the host CLI, login, session files, or keyring. Do not mount host credential directories, the keyring, or DBus socket to simulate this. The 0.1.1 prebuilt Docker image remains an API/environment-credential distribution; the commands below refer to that version explicitly.
+
 ## Load a prebuilt image
 
 For a release that provides `agent-desk_0.1.1_linux_amd64.docker.tar.gz`, download that archive and its accompanying SHA-256 checksum file from the release. This archive is for Linux amd64; do not assume it supports arm64. Verify the checksum, then load the image:
