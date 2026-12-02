@@ -38,7 +38,8 @@ class AptRepositoryTest(unittest.TestCase):
             release = site / "dists/preview"
             subprocess.run(["gpg", "--verify", str(release / "InRelease")], env=env, check=True, capture_output=True)
             index = release / "main/binary-amd64/Packages"
-            self.assertIn("Filename: " + url, index.read_text())
+            self.assertIn("Filename: pool/main/a/agent-desk/" + deb.name, index.read_text())
+            self.assertEqual(deb.read_bytes(), (site / "pool/main/a/agent-desk" / deb.name).read_bytes())
             self.assertIn("SHA256: " + hashlib.sha256(deb.read_bytes()).hexdigest(), index.read_text())
             self.assertEqual(public.read_bytes(), (site / "agent-desk.asc").read_bytes())
             subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=env, check=False)

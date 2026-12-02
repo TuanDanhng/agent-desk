@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Build signed APT metadata pointing to immutable GitHub Release downloads."""
+"""Build a signed APT preview repository from a verified release package."""
 import argparse
 import hashlib
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 
@@ -23,7 +24,10 @@ def build(package, output, download_url, fingerprint, public_key):
         raise ValueError("Unexpected Debian package identity")
     contents = package.read_bytes()
     metadata = "".join(f"{key}: {value}\n" for key, value in fields.items())
-    metadata += f"Filename: {download_url}\nSize: {len(contents)}\nSHA256: {hashlib.sha256(contents).hexdigest()}\n\n"
+    pool = output / "pool/main/a/agent-desk"
+    pool.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(package, pool / package.name)
+    metadata += f"Filename: pool/main/a/agent-desk/{package.name}\nSize: {len(contents)}\nSHA256: {hashlib.sha256(contents).hexdigest()}\n\n"
     target = output / "dists/preview/main/binary-amd64"
     target.mkdir(parents=True, exist_ok=True)
     (target / "Packages").write_text(metadata)

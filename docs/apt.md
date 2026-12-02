@@ -60,7 +60,7 @@ This does not uninstall the app or remove workspace data.
 
 ## Publishing and trust
 
-GitHub Pages hosts public-key and signed metadata only; package downloads use HTTPS GitHub Releases URLs and their SHA-256 is included in signed `Packages` metadata. Only the latest selected preview is indexed. The initial key expires in December 2028; rotate it before expiration and document new fingerprints explicitly. Private key material is stored in the repository's `APT_SIGNING_KEY` Actions secret, never in source control.
+GitHub Pages hosts the public key, signed metadata, and a `pool/` copy of the verified release package. Package SHA-256 is included in signed `Packages` metadata. The site currently indexes one selected preview to keep its size below GitHub Pages limits. Only the latest selected preview is indexed. The initial key expires in December 2028; rotate it before expiration and document new fingerprints explicitly. Private key material is stored in the repository's `APT_SIGNING_KEY` Actions secret, never in source control.
 
 The `Publish preview APT` workflow supports manual selection of a verified release tag. A `release: published` event also triggers it when GitHub delivers that event; releases created with a workflow's `GITHUB_TOKEN` do not recursively trigger workflows. The Ubuntu release workflow therefore calls this workflow explicitly after successful publication.
 
