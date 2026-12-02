@@ -1,4 +1,5 @@
-import type { State, Health, CliStatus, Engine, Settings, Event, Review, Project, Task, Session } from './types';
+import type { State, Health, CliStatus, Engine, Models, Settings, Event, Review, Project, Task, Session } from './types';
+import { sendPayload } from './logic.mjs';
 
 declare global { interface Window { __AGENT_DESK_API__?: string } }
 // Optional runtime override must be same-origin or loopback; never send the token elsewhere.
@@ -31,8 +32,8 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
     if (response.status === 401 || response.status === 403) throw new Error('Access denied. Open the token URL printed by the backend to reconnect.');
     // A settings error must never echo a submitted credential back into the UI.
     if (path === '/settings' || path === '/settings/migrate') throw new Error(`Could not update settings (${response.status}). Check the credential store and try again.`);
-    const detail = await response.text();
-    throw new Error(`${method} ${path}: ${response.status} ${detail.slice(0, 250)}`);
+    // Never reflect raw backend or subprocess output (which can contain credentials).
+    throw new Error(`Request failed (${response.status}). Check the backend connection and engine setup, then retry.`);
   }
   if (response.status === 204) return undefined as T;
   const text = await response.text();
@@ -43,13 +44,15 @@ export const api = {
   state: () => request<State>('/state'),
   health: () => request<Health>('/health'),
   cliStatus: () => request<CliStatus>('/cli/status'),
+  agyStatus: () => request<CliStatus>('/agy/status'),
+  models: (engine: Exclude<Engine, 'demo'>) => request<Models>('/models?engine=' + engine),
   settings: () => request<Settings>('/settings'),
   saveSettings: (api_key: string) => request<void>('/settings', 'PUT', { api_key }),
   migrateSettings: () => request<void>('/settings/migrate', 'POST', {}),
   project: (path: string) => request<Project>('/projects', 'POST', { path }),
   task: (project_id: string, title: string) => request<{ task: Task; session: Session }>('/tasks', 'POST', { project_id, title }),
   events: (id: string, after: number) => request<Event[]>(sessionPath(id) + '/events?after=' + after),
-  send: (id: string, prompt: string, engine: Engine) => request(sessionPath(id) + '/send', 'POST', { prompt, engine }),
+  send: (id: string, prompt: string, engine: Engine, model = '') => request(sessionPath(id) + '/send', 'POST', sendPayload(prompt, engine, model)),
   stop: (id: string) => request(sessionPath(id) + '/stop', 'POST'),
   approval: (id: string, request_id: string, allow: boolean) => request(sessionPath(id) + '/approval', 'POST', { request_id, allow }),
   draft: (id: string, draft: string) => request(sessionPath(id) + '/draft', 'PUT', { draft }),

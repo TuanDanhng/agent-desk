@@ -61,9 +61,11 @@ export function canMigrateCredentials(settings) {
  * @param {import('./types').Engine} engine
  * @param {import('./types').CliStatus | null} cli
  * @param {import('./types').Health | null} health
+ * @param {import('./types').CliStatus | null} [agy]
  */
-export function engineReady(engine, cli, health) {
+export function engineReady(engine, cli, health, agy = null) {
   if (engine === 'demo') return true;
+  if (engine === 'agy') return agy?.installed === true;
   if (engine === 'claude') return health?.engine_available === true;
   return cli?.installed === true && cli.authenticated !== false;
 }
@@ -71,6 +73,28 @@ export function engineReady(engine, cli, health) {
 /** @param {import('./types').CliStatus | null} cli */
 export function needsCliSetup(cli) {
   return !cli?.installed || cli.authenticated === false;
+}
+
+/** Model IDs are opaque: do not trim or rewrite a custom ID.
+ * @param {string} model
+ */
+export function validModel(model) {
+  return model.length <= 128 && !/[\s\x00-\x1f\x7f-\x9f]/u.test(model);
+}
+
+/** @param {string} prompt @param {import('./types').Engine} engine @param {string} [model] */
+export function sendPayload(prompt, engine, model = '') {
+  if (engine !== 'demo' && !validModel(model)) throw new Error('Model ID must be at most 128 characters, without whitespace or control characters.');
+  return { prompt, engine, ...(engine !== 'demo' && model !== '' ? { model } : {}) };
+}
+
+/** Keep unsent choices isolated by session AND engine.
+ * @param {import('./types').Session} session
+ * @param {Partial<Record<import('./types').Engine, string>>} drafts
+ * @param {import('./types').Engine} engine
+ */
+export function modelForEngine(session, drafts, engine) {
+  return drafts[engine] ?? ((session.engine_mode ?? 'cli') === engine ? session.model ?? '' : '');
 }
 
 /** @param {KeyboardEvent} event */

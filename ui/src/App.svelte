@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { api } from './lib/api';
-  import type { State, Event, Health, CliStatus, Engine, Settings, Review, Task } from './lib/types';
-  import { messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup } from './lib/logic.mjs';
+  import type { State, Event, Health, CliStatus, Engine, Models, Settings, Review, Task } from './lib/types';
+  import { messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, validModel, modelForEngine } from './lib/logic.mjs';
   import Markdown from './Markdown.svelte';
 
   let state: State = { projects: [], tasks: [], sessions: [] };
@@ -16,6 +16,40 @@
   let cli: CliStatus | null = null;
   let cliLoading = false;
   let cliError = '';
+  let agy: CliStatus | null = null;
+  let agyLoading = false;
+  let agyError = '';
+  let model = '';
+  let customModel: HTMLInputElement;
+  let modelLists: Partial<Record<Engine, Models>> = {};
+  let modelLoading: Partial<Record<Engine, boolean>> = {};
+  let modelDrafts: Record<string, Partial<Record<Engine, string>>> = {};
+  let loadedSession = '';
+
+  $: if (selected && selected !== loadedSession && state.sessions.some((s) => s.id === selected)) {
+    loadedSession = selected;
+    const saved = state.sessions.find((s) => s.id === selected)!;
+    engine = saved.engine_mode ?? 'cli';
+    model = modelForEngine(saved, modelDrafts[selected] ?? {}, engine);
+  }
+  $: if (engine !== 'demo' && !modelLists[engine] && !modelLoading[engine]) void loadModels(engine);
+  $: modelError = engine !== 'demo' && !validModel(model) ? 'Model ID must be at most 128 characters, without whitespace or control characters.' : '';
+
+  async function loadModels(mode: Exclude<Engine, 'demo'>) {
+    modelLoading = { ...modelLoading, [mode]: true };
+    try { modelLists = { ...modelLists, [mode]: await api.models(mode) }; }
+    catch { modelLists = { ...modelLists, [mode]: { models: [], source: 'cli', error: 'Could not load models. Recheck the backend connection or use a custom model ID.' } }; }
+    finally { modelLoading = { ...modelLoading, [mode]: false }; }
+  }
+  function changeEngine(mode: Engine) {
+    engine = mode;
+    const saved = state.sessions.find((s) => s.id === selected);
+    model = saved ? modelForEngine(saved, modelDrafts[selected] ?? {}, mode) : '';
+  }
+  function changeModel(value: string) {
+    model = value;
+    modelDrafts = { ...modelDrafts, [selected]: { ...modelDrafts[selected], [engine]: value } };
+  }
   let settingsDialog: HTMLDialogElement;
   let settings: Settings | null = null;
   let apiKey = '';
@@ -49,7 +83,7 @@
   let alive = true;
   let refreshing: Promise<void> | undefined;
 
-  $: ready = engineReady(engine, cli, health);
+  $: ready = engineReady(engine, cli, health, agy);
   $: session = state.sessions.find((s) => s.id === selected);
   $: task = state.tasks.find((t) => t.id === session?.task_id);
   $: project = state.projects.find((p) => p.id === task?.project_id);
@@ -89,7 +123,7 @@
   async function connect() {
     loading = true;
     try {
-      await Promise.all([refresh(), api.health().then((value) => { health = value; }), checkCli()]);
+      await Promise.all([refresh(), api.health().then((value) => { health = value; }), checkCli(), checkAgy()]);
       error = '';
       if (firstConnection) {
         firstConnection = false;
@@ -105,10 +139,16 @@
     catch { cli = null; cliError = 'Could not detect the local CLI. Check the backend connection, then recheck.'; }
     finally { cliLoading = false; }
   }
+  async function checkAgy() {
+    agyLoading = true; agyError = '';
+    try { agy = await api.agyStatus(); }
+    catch { agy = null; agyError = 'Could not detect AGY. Check the backend connection, then recheck.'; }
+    finally { agyLoading = false; }
+  }
   async function openSettings() {
     apiKey = ''; settingsError = ''; settingsNotice = ''; settings = null;
     settingsDialog.showModal();
-    await Promise.all([loadSettings(), checkCli()]);
+    await Promise.all([loadSettings(), checkCli(), checkAgy()]);
   }
   async function loadSettings() {
     settingsLoading = true; settingsError = '';
@@ -128,7 +168,7 @@
       apiKey = '';
       const [nextSettings, nextHealth] = await Promise.all([api.settings(), api.health()]);
       settings = nextSettings; health = nextHealth;
-      if (!remove && nextHealth.engine_available) engine = 'claude';
+      if (!remove && nextHealth.engine_available) changeEngine('claude');
       settingsNotice = remove
         ? 'System keyring key removed. Any detected legacy plaintext file is not migrated by this action.'
         : nextHealth.engine_available ? 'API key saved in the system keyring. Claude is ready to use.' : 'API key saved in the system keyring. Claude is not ready yet; check the engine status below.';
@@ -147,7 +187,7 @@
       migrated = true;
       const [nextSettings, nextHealth] = await Promise.all([api.settings(), api.health()]);
       settings = nextSettings; health = nextHealth;
-      if (nextHealth.engine_available) engine = 'claude';
+      if (nextHealth.engine_available) changeEngine('claude');
       settingsNotice = nextSettings.legacy_key_file
         ? 'The key was copied to the system keyring, but a legacy plaintext file is still detected. It has not been fully removed.'
         : 'Legacy key migrated to the system keyring and the old plaintext file removed.';
@@ -213,12 +253,14 @@
   async function send() {
     const id = selected;
     const prompt = (drafts[id] ?? '').trim();
-    if (!id || !prompt || busy || active || composing || !ready) return;
+    if (!id || !prompt || busy || active || composing || !ready || modelError) return;
+    const requestEngine = engine;
+    const requestModel = model;
     busy = true;
     try {
       clearTimeout(draftTimer);
       await flush(id);
-      await api.send(id, prompt, engine);
+      await api.send(id, prompt, requestEngine, requestModel);
       // Preserve edits made while the request was in flight.
       if ((drafts[id] ?? '').trim() === prompt) {
         drafts = { ...drafts, [id]: '' }; dirty.add(id); await flush(id);
@@ -319,7 +361,7 @@
       <div class="session-header"><div><div class="eyebrow">WORK SESSION</div><h1>{task.title}</h1><div class="session-meta"><span class="status-dot {session.status}"></span>{session.status.replace('_', ' ')}<span>·</span><span>{new Date(session.created_at).toLocaleString()}</span></div></div><div class="header-actions"><label class="sr-only" for="task-status">Task status</label><select id="task-status" value={task.status} disabled={busy} onchange={(e) => changeStatus(e.currentTarget.value as Task['status'])}><option value="todo">To do</option><option value="in_progress">In progress</option><option value="review">Review</option><option value="done">Done</option></select><button class:chosen={reviewOpen} onclick={() => { reviewOpen = !reviewOpen; if (reviewOpen) void loadReview(); }}>Review changes</button></div></div>
       <div class="session-body" class:with-review={reviewOpen}>
         <section class="conversation" aria-label="Session conversation">
-          <div class="mode-notice"><span class="mode-chip">{engine === 'demo' ? 'DEMO' : engine === 'cli' ? 'LOCAL CLI' : 'API / SDK'}</span><span>{engine === 'demo' ? 'Simulation mode. No AI calls are made.' : engine === 'cli' ? 'Creates or resumes CLI sessions managed by this app, not an arbitrary running terminal session. CLI prompts requiring approval are currently denied; app approval cards apply to API / SDK mode only.' : 'Optional API / SDK engine. Tool approval cards below apply to this mode.'}</span></div>
+          <div class="mode-notice"><span class="mode-chip">{engine === 'demo' ? 'DEMO' : engine === 'cli' ? 'LOCAL CLI' : engine === 'agy' ? 'AGY / ACP' : 'API / SDK'}</span><span>{engine === 'demo' ? 'Simulation mode. No AI calls are made.' : engine === 'cli' ? 'Creates or resumes CLI sessions managed by this app, not an arbitrary running terminal session. CLI prompts requiring approval are currently denied; app approval cards apply to AGY / ACP and API / SDK modes.' : engine === 'agy' ? 'Uses the installed AGY CLI over ACP. Real tool permission requests appear as approval cards below. Login is managed by AGY in your terminal.' : 'Optional API / SDK engine. Tool approval cards below apply to this mode.'}</span></div>
           {#if eventError}<div class="error-banner" role="alert">{eventError} Retrying…</div>{/if}
           <div class="timeline" bind:this={scroller} onscroll={() => { nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 100; if (nearBottom) newOutput = false; }}>
             {#if !timeline.length}<div class="conversation-empty"><div class="empty-symbol">↗</div><h2>A clear space to build.</h2><p>Describe the next step. Review tool requests<br />and changes before moving forward.</p></div>{/if}
@@ -341,8 +383,24 @@
           {#if newOutput}<button class="new-output" onclick={scrollBottom}>New output ↓</button>{/if}
           <form class="composer" onsubmit={(e) => { e.preventDefault(); void send(); }}>
             <label class="sr-only" for="prompt">Message for this session</label><textarea id="prompt" placeholder="Describe what you want to work on…" value={drafts[selected] ?? ''} oninput={(e) => editDraft(e.currentTarget.value)} oncompositionstart={() => composing = true} oncompositionend={() => composing = false} onkeydown={(e) => { if (isSendShortcut(e) && !composing) { e.preventDefault(); void send(); } }} rows="3"></textarea>
-            <div class="composer-toolbar"><div class="engine-select"><label for="engine">Engine</label><select id="engine" bind:value={engine} disabled={active || busy}><option value="cli">Local Claude Code CLI{needsCliSetup(cli) ? ' · setup required' : ''}</option><option value="claude">API / SDK · optional{!health?.engine_available ? ' · setup required' : ''}</option><option value="demo">Demo · simulation, no AI</option></select></div><div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div></div>
-            {#if !ready}<small class="engine-hint">{engine === 'cli' ? 'Local CLI needs installation or terminal login.' : 'Optional API / SDK mode needs configuration.'} <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Open settings</button> Or select Demo for a simulation.</small>{:else if engine === 'cli' && cli?.authenticated === null}<small class="engine-hint">CLI authentication could not be verified. Sending is enabled; the CLI will decide whether login is required. Recheck in Settings.</small>{/if}
+            <div class="composer-toolbar"><div class="engine-select"><label for="engine">Engine</label><select id="engine" value={engine} onchange={(e) => changeEngine(e.currentTarget.value as Engine)} disabled={active || busy}><option value="cli">Local Claude Code CLI{needsCliSetup(cli) ? ' · setup required' : ''}</option><option value="claude">API / SDK · optional{!health?.engine_available ? ' · setup required' : ''}</option><option value="agy">AGY / ACP{!agy?.installed ? ' · setup required' : ''}</option><option value="demo">Demo · simulation, no AI</option></select></div><div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready || !!modelError}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div></div>
+            {#if engine !== 'demo'}
+              <div class="model-controls">
+                <label for="model">Model</label>
+                <select id="model" value={modelLists[engine]?.models.some((m) => m.id === model) || model === '' ? model : '__custom__'} disabled={active || busy} onchange={(e) => { if (e.currentTarget.value !== '__custom__') changeModel(e.currentTarget.value); else { customModel?.focus(); } }}>
+                  <option value="">Default · engine chooses</option>
+                  {#each modelLists[engine]?.models.filter((m) => m.id !== '') ?? [] as option}<option value={option.id}>{option.name}</option>{/each}
+                  <option value="__custom__">Custom model ID</option>
+                </select>
+                <input bind:this={customModel} aria-label="Custom model ID" placeholder="Custom model ID (or leave blank for default)" value={model} oninput={(e) => changeModel(e.currentTarget.value)} disabled={active || busy} maxlength="128" spellcheck={false} autocapitalize="none" />
+                <button type="button" disabled={modelLoading[engine]} onclick={() => { if (engine !== 'demo') void loadModels(engine); }}>{modelLoading[engine] ? 'Loading…' : 'Refresh models'}</button>
+              </div>
+              <small class="engine-hint">{engine === 'agy' ? 'Model options come from live AGY discovery only; no static AGY model IDs are assumed.' : 'Backend-provided CLI / SDK aliases, not a claim of account access. Custom model IDs are supported.'}</small>
+              {#if modelLists[engine]?.error}<small class="engine-hint" role="status">Model discovery unavailable. Refresh models or enter a custom model ID; the engine will verify access.</small>{/if}
+              {#if modelError}<small class="event-error" role="alert">{modelError}</small>{/if}
+            {/if}
+            {#if engine === 'agy' && agy?.installed}<small class="engine-hint">AGY is installed; authentication is unknown. Sending is enabled. If login is needed, run <code>agy</code> in your own terminal and complete its official login flow, then recheck Settings.</small>{/if}
+            {#if !ready}<small class="engine-hint">{engine === 'cli' ? 'Local CLI needs installation or terminal login.' : engine === 'agy' ? 'AGY needs installation on the backend machine.' : 'Optional API / SDK mode needs configuration.'} <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Open settings</button> Or select Demo for a simulation.</small>{:else if engine === 'cli' && cli?.authenticated === null}<small class="engine-hint">CLI authentication could not be verified. Sending is enabled; the CLI will decide whether login is required. Recheck in Settings.</small>{/if}
           </form>
         </section>
         {#if reviewOpen}<aside class="review-panel" aria-label="Git review"><div class="review-heading"><h2>Working tree</h2><button class="quiet" disabled={reviewLoading} onclick={loadReview}>Refresh</button><button class="quiet" aria-label="Close review" onclick={() => reviewOpen = false}>×</button></div><p class="review-warning">Raw repository diff. The baseline may include existing changes; this view does not attribute changes to this session.</p>{#if reviewLoading}<p class="muted">Reading git changes…</p>{:else if reviewError}<p class="event-error" role="alert">{reviewError}</p>{:else if review}<dl><dt>Baseline</dt><dd>{review.baseline}</dd><dt>Current</dt><dd>{review.current}</dd></dl><h3>Raw diff</h3><pre class="diff">{review.diff || 'No tracked changes reported.'}</pre><h3>Untracked files</h3>{#if review.untracked.length}<ul>{#each review.untracked as file}<li><code>{file}</code></li>{/each}</ul>{:else}<p class="muted">No untracked files reported.</p>{/if}{/if}</aside>{/if}
@@ -371,7 +429,18 @@
         <li>Complete first login in your own terminal: <code>claude auth login</code>. Agent Desk does not provide in-app CLI authentication. Then recheck above.</li>
         <li>If the backend cannot find it, set <code>AGENT_DESK_CLAUDE_BIN=/absolute/path/to/claude</code> in the backend environment and restart Agent Desk. This must point to the executable, not a credentials file.</li>
       </ol>
-      <p class="storage-warning"><strong>CLI sessions and permissions</strong>This app creates CLI sessions and resumes only sessions it manages. It cannot attach to an arbitrary currently-running terminal session. Print mode uses <code>--permission-prompts none</code>: tool actions that require approval are currently denied, not bypassed. The app's permission cards apply only to API / SDK mode. For interactive approvals, use Claude Code directly in your terminal.</p>
+      <p class="storage-warning"><strong>CLI sessions and permissions</strong>This app creates CLI sessions and resumes only sessions it manages. It cannot attach to an arbitrary currently-running terminal session. Print mode uses <code>--permission-prompts none</code>: tool actions that require approval are currently denied, not bypassed. The app's permission cards apply to AGY / ACP and API / SDK modes, not this CLI print mode. For interactive approvals, use Claude Code directly in your terminal.</p>
+    </section>
+    <section class="cli-settings" aria-labelledby="agy-title">
+      <h3 id="agy-title">AGY / ACP · installed CLI</h3>
+      <p>Uses your existing AGY installation untouched. AGY manages its own credentials and official login flow outside this app. No credential files are read or copied, and there is no in-app OAuth integration.</p>
+      <div class="settings-status" role="status"><span class="status-dot" class:running={agy?.installed}></span><strong>{agyLoading ? 'Checking AGY…' : !agy ? 'AGY status unavailable' : agy.installed ? 'Installed · authentication unknown' : 'AGY not found'}</strong></div>
+      {#if agy?.installed}<div class="settings-logs"><span>Executable</span><code>{agy.path ?? 'Path unavailable'}</code><span>Version</span><code>{agy.version ?? 'Unknown'}</code></div><p class="storage-warning">Sending is enabled when installed. AGY will report whether login is needed; Agent Desk does not claim that authentication was verified.</p>{/if}
+      {#if agyError}<p class="event-error" role="alert">{agyError}</p>{/if}
+      {#if agy?.auth_error}<p class="storage-warning">AGY authentication could not be checked. Run AGY in your terminal for its official status and login flow.</p>{/if}
+      <button type="button" disabled={agyLoading} onclick={() => { void checkAgy(); }}>{agyLoading ? 'Detecting…' : 'Detect / recheck AGY'}</button>
+      <ol class="cli-instructions"><li>Install AGY on the backend machine if it is not already installed.</li><li>Run <code>agy</code> in your own terminal and complete its official login flow. Then recheck above.</li></ol>
+      <p class="storage-warning">AGY uses ACP for real tool permission requests. Review its Allow / Deny cards in the session; this is separate from Claude CLI print mode, where approval-requiring actions are denied.</p>
     </section>
     <section class="api-settings" aria-labelledby="api-title">
     <h3 id="api-title">API / SDK · optional</h3>

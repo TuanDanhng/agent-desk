@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { markdownBlocks, messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup } from './logic.mjs';
+import { markdownBlocks, messages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, sendPayload, validModel, modelForEngine } from './logic.mjs';
 
 test('local CLI readiness is independent of optional API credentials', () => {
   assert.equal(engineReady('cli', null, { engine_available: true }), false);
@@ -19,6 +19,38 @@ test('local CLI readiness is independent of optional API credentials', () => {
       assert.equal(engineReady('demo', cli, null), true);
     }
   }
+});
+
+test('AGY readiness only requires installed CLI; terminal auth remains unknown', () => {
+  assert.equal(engineReady('agy', null, { engine_available: true }), false);
+  assert.equal(engineReady('agy', null, null, { installed: false, authenticated: null }), false);
+  assert.equal(engineReady('agy', null, null, { installed: true, authenticated: null }), true);
+});
+
+test('model payload preserves custom opaque IDs and omits engine default', () => {
+  for (const engine of ['cli', 'claude', 'agy']) {
+    assert.deepEqual(sendPayload('hello', engine, ''), { prompt: 'hello', engine });
+    assert.deepEqual(sendPayload('hello', engine, 'custom/id:v2'), { prompt: 'hello', engine, model: 'custom/id:v2' });
+    for (const invalid of [' leading', 'trailing ', 'has space', 'a\nb', 'a\u0000b', 'a\u007fb', 'x'.repeat(129)]) {
+      assert.equal(validModel(invalid), false);
+      assert.throws(() => sendPayload('hello', engine, invalid));
+    }
+  }
+  assert.equal(validModel('x'.repeat(128)), true);
+  assert.deepEqual(sendPayload('hello', 'demo', 'ignored'), { prompt: 'hello', engine: 'demo' });
+});
+
+test('saved session model and unsent per-engine choices never leak across engines or sessions', () => {
+  const session = { engine_mode: 'agy', model: 'live-agy-model' };
+  const drafts = { cli: 'sonnet', agy: 'custom-agy' };
+  assert.equal(modelForEngine(session, {}, 'agy'), 'live-agy-model');
+  assert.equal(modelForEngine(session, {}, 'cli'), '');
+  assert.equal(modelForEngine(session, drafts, 'agy'), 'custom-agy');
+  assert.equal(modelForEngine(session, drafts, 'cli'), 'sonnet');
+  assert.equal(modelForEngine(session, drafts, 'claude'), '');
+  assert.equal(modelForEngine({ engine_mode: 'cli', model: 'opus' }, {}, 'cli'), 'opus');
+  assert.equal(modelForEngine(session, { agy: '' }, 'agy'), '');
+  assert.equal(modelForEngine({}, {}, 'cli'), '');
 });
 
 test('credential controls require an available desktop keyring; migration also requires a legacy file', () => {
@@ -38,7 +70,8 @@ test('credential controls require an available desktop keyring; migration also r
 
 test('settings API sends explicit migration only and never exposes credential error bodies', async () => {
   const source = readFileSync(new URL('./api.ts', import.meta.url), 'utf8');
-  const js = ts.transpile(source.replace('import.meta.env.VITE_API_BASE', 'undefined'), { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 });
+  const logicUrl = new URL('./logic.mjs', import.meta.url).href;
+  const js = ts.transpile(source.replace('import.meta.env.VITE_API_BASE', 'undefined').replace("'./logic.mjs'", JSON.stringify(logicUrl)), { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 });
   const original = Object.fromEntries(['window', 'location', 'sessionStorage', 'fetch'].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   const calls = [];
   let fail = false;
@@ -67,14 +100,23 @@ test('settings API sends explicit migration only and never exposes credential er
     assert.deepEqual(await api.cliStatus(), { installed: true, path: '/usr/bin/claude', version: 'test-version', authenticated: null, auth_error: 'Status unsupported' });
     assert.equal(calls[4].url, 'http://localhost/api/cli/status');
     assert.equal(calls[4].method, 'GET');
-    for (const engine of ['cli', 'claude', 'demo']) {
+    for (const engine of ['cli', 'claude', 'agy', 'demo']) {
       await api.send('session/1', 'hello', engine);
       const call = calls.at(-1);
       assert.equal(call.url, 'http://localhost/api/sessions/session%2F1/send');
       assert.equal(call.method, 'POST');
       assert.deepEqual(JSON.parse(call.body), { prompt: 'hello', engine });
     }
+    for (const engine of ['cli', 'claude', 'agy']) {
+      await api.models(engine);
+      assert.equal(calls.at(-1).url, 'http://localhost/api/models?engine=' + engine);
+      await api.send('s', 'hello', engine, 'custom/provider:model-v1');
+      assert.deepEqual(JSON.parse(calls.at(-1).body), { prompt: 'hello', engine, model: 'custom/provider:model-v1' });
+    }
+    await api.agyStatus();
+    assert.equal(calls.at(-1).url, 'http://localhost/api/agy/status');
     fail = true;
+    await assert.rejects(() => api.models('agy'), (error) => !error.message.includes('secret-must-not-be-shown'));
     for (const operation of [() => api.settings(), () => api.saveSettings('test-key'), () => api.migrateSettings()]) {
       await assert.rejects(operation(), (error) => !error.message.includes('secret-must-not-be-shown'));
     }
