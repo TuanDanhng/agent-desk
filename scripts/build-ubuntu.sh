@@ -88,8 +88,12 @@ Description: Local task and session workspace for coding agents
  Agent Desk packages its Tauri desktop, local server, UI, bridge and Node runtime.
  Built for Ubuntu 24.04 amd64. No user-installed Node or npm is required.
 EOF
-DEB=$OUT/agent-desk_${VERSION}_amd64.deb
+NAME=agent-desk_${VERSION}_amd64.deb
+DEB=$WORK/$NAME
 dpkg-deb --root-owner-group --build "$STAGE" "$DEB"
 python3 -I "$ROOT/desktop/verify-package.py" "$DEB"
-(cd "$OUT" && sha256sum "$(basename "$DEB")" > "$(basename "$DEB").sha256")
-printf 'Verified package: %s\n' "$DEB"
+(cd "$WORK" && sha256sum "$NAME" > "$NAME.sha256")
+# Never overwrite a previous verified package with a partial/failed build.
+install -m644 "$DEB" "$OUT/$NAME"
+install -m644 "$DEB.sha256" "$OUT/$NAME.sha256"
+printf 'Verified package: %s\n' "$OUT/$NAME"
