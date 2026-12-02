@@ -1,0 +1,282 @@
+use crate::{App, store::err};
+use serde_json::{Value, json};
+use std::{collections::HashMap, process::Stdio, sync::Arc};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    sync::{Mutex, mpsc},
+    time::{Duration, timeout},
+};
+
+pub type Runs = Arc<Mutex<HashMap<String, Run>>>;
+pub struct Run {
+    pub project_id: String,
+    pub sender: mpsc::Sender<Value>,
+}
+
+pub async fn git(path: &str, args: &[&str]) -> String {
+    let mut child = match Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => return format!("Git unavailable: {e}"),
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return "Git output unavailable".into();
+    };
+    let mut bytes = Vec::new();
+    let result = timeout(Duration::from_secs(10), async {
+        use tokio::io::AsyncReadExt;
+        stdout.take(150_001).read_to_end(&mut bytes).await?;
+        if bytes.len() > 150_000 {
+            let _ = child.kill().await;
+        }
+        child.wait().await
+    })
+    .await;
+    match result {
+        Ok(Ok(status)) if status.success() || bytes.len() > 150_000 => {
+            let truncated = bytes.len() > 150_000;
+            bytes.truncate(150_000);
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if truncated {
+                text.push_str("\n[Output truncated at 150 KB]");
+            }
+            text
+        }
+        Ok(Ok(_)) => "Git unavailable: not a supported Git working tree or revision".into(),
+        Ok(Err(e)) => format!("Git unavailable: {e}"),
+        Err(_) => "Git command timed out".into(),
+    }
+}
+
+pub async fn start(app: App, id: String, prompt: String, engine: String) -> Result<(), String> {
+    let (project, path, resume, _) = app.store.context(id.clone()).await?;
+    let mut runs = app.runs.lock().await;
+    if runs.values().any(|r| r.project_id == project) {
+        return Err("A session is already running in this project".into());
+    }
+    if engine == "claude" && !app.engine_available {
+        return Err(
+            "Install the bridge dependencies and configure ANTHROPIC_API_KEY before using Claude"
+                .into(),
+        );
+    }
+    let (sender, receiver) = mpsc::channel(32);
+    let baseline = git(&path, &["status", "--porcelain=v1"]).await;
+    let sid = id.clone();
+    app.store.run(move|c| {c.execute("UPDATE sessions SET status='running',baseline=?2,draft='' WHERE id=?1",rusqlite::params![sid,baseline]).map_err(err)?;c.execute("UPDATE tasks SET status='in_progress' WHERE id=(SELECT task_id FROM sessions WHERE id=?1)",[sid]).map_err(err)?;Ok(())}).await?;
+    app.store
+        .event(id.clone(), "user", json!({"text":prompt}))
+        .await?;
+    runs.insert(
+        id.clone(),
+        Run {
+            project_id: project,
+            sender,
+        },
+    );
+    drop(runs);
+    tokio::spawn(async move {
+        let result = if engine == "demo" {
+            demo(&app, &id, receiver).await
+        } else {
+            bridge(&app, &id, &path, &prompt, resume, receiver).await
+        };
+        let sid = id.clone();
+        let _=app.store.run(move|c| {
+            c.execute("INSERT INTO events(session_id,kind,payload) SELECT p.session_id,'approval_resolved',json_object('request_id',json_extract(p.payload,'$.request_id'),'allow',json('false'),'reason','run_ended') FROM events p WHERE p.session_id=?1 AND p.kind='permission' AND NOT EXISTS(SELECT 1 FROM events r WHERE r.session_id=p.session_id AND r.kind='approval_resolved' AND json_extract(r.payload,'$.request_id')=json_extract(p.payload,'$.request_id'))",[sid]).map_err(err)?;
+            Ok(())
+        }).await;
+        match result {
+            Ok(true) => {
+                let _ = app.store.status(id.clone(), "idle").await;
+                let _ = app.store.event(id.clone(), "done", json!({})).await;
+                let sid = id.clone();
+                let _=app.store.run(move|c|{c.execute("UPDATE tasks SET status='review' WHERE id=(SELECT task_id FROM sessions WHERE id=?1)",[sid]).map_err(err)?;Ok(())}).await;
+            }
+            Ok(false) => {
+                let _ = app.store.status(id.clone(), "interrupted").await;
+                let _=app.store.event(id.clone(),"system",json!({"text":"Run interrupted. No operation will be replayed automatically."})).await;
+            }
+            Err(e) => {
+                let _ = app.store.status(id.clone(), "failed").await;
+                let _ = app
+                    .store
+                    .event(id.clone(), "error", json!({"message":e}))
+                    .await;
+            }
+        }
+        app.runs.lock().await.remove(&id);
+    });
+    Ok(())
+}
+
+async fn demo(app: &App, id: &str, mut rx: mpsc::Receiver<Value>) -> Result<bool, String> {
+    app.store.event(id.into(),"system",json!({"text":"DEMO: deterministic local simulation. No model calls or files modified."})).await?;
+    for word in [
+        "Xin chào! ",
+        "This is a local demo. ",
+        "Permissions, history, and interruption work without an API call.\n",
+    ] {
+        tokio::select! {
+            _=tokio::time::sleep(Duration::from_millis(180))=>app.store.event(id.into(),"text",json!({"text":word})).await?,
+            _=rx.recv()=>return Ok(false),
+        }
+    }
+    let request = uuid::Uuid::new_v4().to_string();
+    app.store.status(id.into(), "waiting_approval").await?;
+    app.store.event(id.into(),"permission",json!({"request_id":request,"tool":"Demo inspection","input":{"action":"Simulate a read-only inspection; no command will run"}})).await?;
+    while let Some(cmd) = rx.recv().await {
+        if cmd["type"] == "interrupt" {
+            return Ok(false);
+        }
+        if cmd["type"] == "approve" && cmd["request_id"] == request {
+            let allow = cmd["allow"].as_bool().unwrap_or(false);
+            app.store.status(id.into(), "running").await?;
+            app.store
+                .event(
+                    id.into(),
+                    "approval_resolved",
+                    json!({"request_id":request,"allow":allow}),
+                )
+                .await?;
+            app.store.event(id.into(),"text",json!({"text":if allow {"\nDemo inspection approved. No real tools executed. Ready for your review."} else {"\nDemo inspection denied. No action executed. Ready for your review."}})).await?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn read_event(
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    reader.take(2_000_001).read_until(b'\n', buffer).await
+}
+
+async fn bridge(
+    app: &App,
+    id: &str,
+    path: &str,
+    prompt: &str,
+    resume: Option<String>,
+    mut rx: mpsc::Receiver<Value>,
+) -> Result<bool, String> {
+    let mut child = Command::new("node")
+        .arg(&app.bridge_path)
+        .current_dir(path)
+        .env_remove("CLAUDECODE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut input = child.stdin.take().ok_or("Bridge stdin unavailable")?;
+    let output = child.stdout.take().ok_or("Bridge stdout unavailable")?;
+    let mut start = json!({"type":"start","cwd":path,"prompt":prompt});
+    if let Some(resume) = resume {
+        start["resume"] = json!(resume);
+    }
+    input
+        .write_all(format!("{start}\n").as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let (event_tx, mut event_rx) = mpsc::channel(32);
+    let reader = tokio::spawn(async move {
+        let mut output = BufReader::new(output);
+        loop {
+            let mut bytes = Vec::new();
+            let event = match read_event(&mut output, &mut bytes).await {
+                Ok(0) => break,
+                Ok(n) if n > 2_000_000 => Err("Engine event exceeded size limit".to_string()),
+                Ok(_) => serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|e| format!("Invalid engine event: {e}")),
+                Err(e) => Err(e.to_string()),
+            };
+            let failed = event.is_err();
+            if event_tx.send(event).await.is_err() || failed {
+                break;
+            }
+        }
+    });
+    let mut complete = false;
+    let mut streamed = false;
+    let mut failure = None;
+    let mut stopped = false;
+    let stop_deadline = tokio::time::sleep(Duration::from_secs(86_400));
+    tokio::pin!(stop_deadline);
+    loop {
+        tokio::select! {
+            _=&mut stop_deadline, if stopped=>break,
+            cmd=rx.recv(), if !stopped=> {
+                let Some(cmd)=cmd else {break};
+                input.write_all(format!("{cmd}\n").as_bytes()).await.map_err(|e|e.to_string())?;
+                if cmd["type"]=="interrupt" {
+                    stopped=true;
+                    stop_deadline.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(5));
+                }
+            }
+            event=event_rx.recv()=> {
+                let Some(event)=event else {break};
+                let value=match event {Ok(value)=>value,Err(e)=>{failure=Some(e);break}};
+                match value["type"].as_str() {
+                    Some("approval_resolved")=> {
+                        app.store.status(id.into(),"running").await?;
+                        app.store.event(id.into(),"approval_resolved",json!({"request_id":value["request_id"],"allow":value["allow"],"reason":value["reason"]})).await?;
+                    }
+                    Some("permission")=>{app.store.status(id.into(),"waiting_approval").await?;app.store.event(id.into(),"permission",json!({"request_id":value["request_id"],"tool":value["tool"],"input":value["input"]})).await?;}
+                    Some("message")=> {
+                        let m=&value["message"];
+                        if let Some(sid)=m["session_id"].as_str() {let sid=sid.to_string();let id=id.to_string();app.store.run(move|c|{c.execute("UPDATE sessions SET engine_session_id=?2 WHERE id=?1",rusqlite::params![id,sid]).map_err(err)?;Ok(())}).await?;}
+                        if m["type"]=="stream_event" && m["event"]["type"]=="content_block_delta" && m["event"]["delta"]["type"]=="text_delta" {
+                            streamed=true;app.store.event(id.into(),"text",json!({"text":m["event"]["delta"]["text"]})).await?;
+                        }
+                        if m["type"]=="assistant" {
+                            if let Some(blocks)=m["message"]["content"].as_array() {for block in blocks {match block["type"].as_str() {
+                                Some("text") if !streamed=>app.store.event(id.into(),"text",json!({"text":block["text"]})).await?,
+                                Some("tool_use")=>app.store.event(id.into(),"tool",json!({"name":block["name"],"input":block["input"]})).await?,_=>{}
+                            }}}
+                            streamed=false;
+                        }
+                        if m["type"]=="user" && let Some(blocks)=m["message"]["content"].as_array() {
+                            for b in blocks {
+                                if b["type"]=="tool_result" {
+                                    app.store.event(id.into(),"tool_result",json!({"content":b["content"],"is_error":b["is_error"]})).await?;
+                                }
+                            }
+                        }
+                        if m["type"]=="result" && m["is_error"]==true {failure=Some(m["errors"].to_string());}
+                    }
+                    Some("done")=>{complete=true;break}
+                    Some("error")=>{failure=Some(value["message"].as_str().unwrap_or("Engine failed").into());break}
+                    _=>{}
+                }
+            }
+        }
+    }
+    reader.abort();
+    drop(input);
+    if timeout(Duration::from_secs(4), child.wait()).await.is_err() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    if stopped {
+        return Ok(false);
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if !complete {
+        return Err("Engine exited without a completion event".into());
+    }
+    Ok(true)
+}

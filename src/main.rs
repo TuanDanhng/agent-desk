@@ -1,0 +1,385 @@
+mod engine;
+mod store;
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+};
+use engine::Runs;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use store::{Store, err};
+use tokio::sync::Mutex;
+use tower_http::{
+    services::{ServeDir, ServeFile},
+    set_header::SetResponseHeaderLayer,
+};
+
+#[derive(Clone)]
+pub struct App {
+    store: Store,
+    runs: Runs,
+    token: Arc<String>,
+    bridge_path: PathBuf,
+    engine_available: bool,
+}
+#[derive(Debug)]
+struct Error(StatusCode, String);
+impl From<String> for Error {
+    fn from(s: String) -> Self {
+        Self(StatusCode::BAD_REQUEST, s)
+    }
+}
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+
+async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if origin.to_str().ok() != Some(format!("http://{host}").as_str()) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    let expected = format!("Bearer {}", app.token);
+    if req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        != Some(expected.as_str())
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
+}
+
+fn router(app: App, ui: PathBuf) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/state", get(state))
+        .route("/projects", post(project))
+        .route("/tasks", post(task))
+        .route("/tasks/{id}/status", post(task_status))
+        .route("/sessions/{id}/events", get(events))
+        .route("/sessions/{id}/send", post(send))
+        .route("/sessions/{id}/stop", post(stop))
+        .route("/sessions/{id}/approval", post(approval))
+        .route("/sessions/{id}/draft", put(draft))
+        .route("/sessions/{id}/review", get(review))
+        .route_layer(middleware::from_fn_with_state(app.clone(), auth));
+    Router::new().nest("/api",api)
+        .fallback_service(ServeDir::new(&ui).not_found_service(ServeFile::new(ui.join("index.html"))))
+        .layer(DefaultBodyLimit::max(128*1024))
+        .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")))
+        .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS,HeaderValue::from_static("nosniff")))
+        .layer(SetResponseHeaderLayer::if_not_present(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer")))
+        .with_state(app)
+}
+async fn health(State(a): State<App>) -> Json<Value> {
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"engine_available":a.engine_available}))
+}
+async fn state(State(a): State<App>) -> Result<Json<Value>> {
+    Ok(Json(a.store.state().await?))
+}
+#[derive(Deserialize)]
+struct ProjectInput {
+    path: String,
+}
+async fn project(
+    State(a): State<App>,
+    Json(p): Json<ProjectInput>,
+) -> Result<Json<store::Project>> {
+    let path = tokio::fs::canonicalize(&p.path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !path.is_dir() {
+        return Err("Project must be a directory".to_string().into());
+    }
+    Ok(Json(
+        a.store.project(path.to_string_lossy().to_string()).await?,
+    ))
+}
+#[derive(Deserialize)]
+struct TaskInput {
+    project_id: String,
+    title: String,
+}
+async fn task(State(a): State<App>, Json(p): Json<TaskInput>) -> Result<Json<Value>> {
+    if p.title.trim().is_empty() || p.title.len() > 200 {
+        return Err("Task title must contain 1–200 bytes".to_string().into());
+    }
+    Ok(Json(
+        a.store
+            .task(p.project_id, p.title.trim().to_string())
+            .await?,
+    ))
+}
+#[derive(Deserialize)]
+struct StatusInput {
+    status: String,
+}
+async fn task_status(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Json(p): Json<StatusInput>,
+) -> Result<Json<Value>> {
+    if !["todo", "in_progress", "review", "done"].contains(&p.status.as_str()) {
+        return Err("Invalid task status".to_string().into());
+    }
+    a.store
+        .run(move |c| {
+            let n = c
+                .execute(
+                    "UPDATE tasks SET status=?2 WHERE id=?1",
+                    rusqlite::params![id, p.status],
+                )
+                .map_err(err)?;
+            if n == 0 {
+                return Err("Task not found".into());
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)]
+struct EventQuery {
+    #[serde(default)]
+    after: i64,
+}
+async fn events(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Query(q): Query<EventQuery>,
+) -> Result<Json<Vec<store::Event>>> {
+    Ok(Json(a.store.events(id, q.after).await?))
+}
+#[derive(Deserialize)]
+struct SendInput {
+    prompt: String,
+    engine: String,
+}
+async fn send(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Json(p): Json<SendInput>,
+) -> Result<Json<Value>> {
+    if p.prompt.trim().is_empty() || p.prompt.len() > 100_000 {
+        return Err("Prompt must contain 1–100000 bytes".to_string().into());
+    }
+    if !["demo", "claude"].contains(&p.engine.as_str()) {
+        return Err("Unknown engine".to_string().into());
+    }
+    engine::start(a, id, p.prompt, p.engine).await?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn control(a: App, id: String, message: Value) -> Result<Json<Value>> {
+    let runs = a.runs.lock().await;
+    let run = runs
+        .get(&id)
+        .ok_or_else(|| "Session is not running".to_string())?;
+    run.sender
+        .try_send(message)
+        .map_err(|_| "Session control queue is full or closed".to_string())?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn stop(State(a): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
+    control(a, id, json!({"type":"interrupt"})).await
+}
+#[derive(Deserialize)]
+struct ApprovalInput {
+    request_id: String,
+    allow: bool,
+}
+async fn approval(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Json(p): Json<ApprovalInput>,
+) -> Result<Json<Value>> {
+    let sid = id.clone();
+    let request = p.request_id.clone();
+    let pending=a.store.run(move|c| c.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='permission' AND json_extract(payload,'$.request_id')=?2) AND NOT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='approval_resolved' AND json_extract(payload,'$.request_id')=?2)",rusqlite::params![sid,request],|r|r.get::<_,bool>(0)).map_err(err)).await?;
+    if !pending {
+        return Err("Approval request not found or already resolved"
+            .to_string()
+            .into());
+    }
+    control(
+        a,
+        id,
+        json!({"type":"approve","request_id":p.request_id,"allow":p.allow}),
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct DraftInput {
+    draft: String,
+}
+async fn draft(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Json(p): Json<DraftInput>,
+) -> Result<Json<Value>> {
+    if p.draft.len() > 100_000 {
+        return Err("Draft is too large".to_string().into());
+    }
+    a.store
+        .run(move |c| {
+            let n = c
+                .execute(
+                    "UPDATE sessions SET draft=?2 WHERE id=?1",
+                    rusqlite::params![id, p.draft],
+                )
+                .map_err(err)?;
+            if n == 0 {
+                return Err("Session not found".into());
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn review(State(a): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
+    let (_, path, _, baseline) = a.store.context(id).await?;
+    let current = engine::git(&path, &["status", "--porcelain=v1"]).await;
+    let diff = engine::git(
+        &path,
+        &["diff", "HEAD", "--no-ext-diff", "--no-color", "--"],
+    )
+    .await;
+    let untracked = engine::git(&path, &["ls-files", "--others", "--exclude-standard"])
+        .await
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    Ok(Json(
+        json!({"baseline":baseline,"current":current,"diff":diff,"untracked":untracked}),
+    ))
+}
+
+#[tokio::main]
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter("agent_desk=info")
+        .init();
+    let data = std::env::var_os("AGENT_DESK_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
+                })
+                .join("agent-desk")
+        });
+    tokio::fs::create_dir_all(&data).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).await?;
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let bridge_path = std::env::var_os("AGENT_DESK_BRIDGE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("bridge/src/index.mjs"));
+    let token = uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string();
+    let engine_available = std::env::var_os("ANTHROPIC_API_KEY").is_some()
+        && bridge_path
+            .parent()
+            .and_then(|p| p.parent())
+            .is_some_and(|p| {
+                p.join("node_modules/@anthropic-ai/claude-agent-sdk")
+                    .exists()
+            });
+    let app = App {
+        store: Store::open(&data.join("workspace.sqlite3"))?,
+        runs: Arc::new(Mutex::new(HashMap::new())),
+        token: Arc::new(token.clone()),
+        bridge_path,
+        engine_available,
+    };
+    let port = std::env::var("AGENT_DESK_PORT")
+        .unwrap_or_else(|_| "4317".into())
+        .parse::<u16>()?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let address = listener.local_addr()?;
+    println!("AGENT_DESK_URL=http://{address}/#token={token}");
+    let ui = std::env::var_os("AGENT_DESK_UI")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("ui/dist"));
+    axum::serve(listener, router(app.clone(), ui))
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            for run in app.runs.lock().await.values() {
+                let _ = run.sender.try_send(json!({"type":"interrupt"}));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        })
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+    #[tokio::test]
+    async fn api_requires_token_and_rejects_foreign_origin() {
+        let app = App {
+            store: Store::open(std::path::Path::new(":memory:")).unwrap(),
+            runs: Arc::new(Mutex::new(HashMap::new())),
+            token: Arc::new("secret".into()),
+            bridge_path: PathBuf::new(),
+            engine_available: false,
+        };
+        let router = router(app, PathBuf::from("ui/dist"));
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .header("Authorization", "Bearer secret")
+                    .header("Origin", "https://evil.example")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .header("Authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
