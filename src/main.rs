@@ -83,6 +83,7 @@ fn router(app: App, ui: PathBuf) -> Router {
         .route("/cli/status", get(cli_status))
         .route("/agy/status", get(agy_status))
         .route("/codex/status", get(codex_status))
+        .route("/codex/quota", get(codex_quota))
         .route("/providers", get(list_providers).post(save_provider))
         .route("/providers/{id}", axum::routing::delete(remove_provider))
         .route("/models", get(models))
@@ -117,6 +118,10 @@ async fn agy_status() -> Json<Value> {
 async fn codex_status() -> Json<Value> {
     Json(codex::status().await)
 }
+async fn codex_quota() -> Result<Json<Value>> {
+    Ok(Json(catalog::codex_quota().await?))
+}
+
 async fn list_providers(State(a): State<App>) -> Result<Json<Value>> {
     let providers = a.providers.clone();
     let profiles = tokio::task::spawn_blocking(move || providers.list())

@@ -366,6 +366,9 @@ async fn bridge(
                     Some("permission")=>{app.store.status(id.into(),"waiting_approval").await?;app.store.event(id.into(),"permission",json!({"request_id":value["request_id"],"tool":value["tool"],"input":value["input"]})).await?;}
                     Some("message")=> {
                         let m=&value["message"];
+                        if let Some(windows) = crate::catalog::claude_quota(m) {
+                            app.store.event(id.into(), "quota", json!({"windows":windows})).await?;
+                        }
                         if m["type"] == "system" && m["subtype"] == "init"
                             && let Some(model) = m["model"].as_str().filter(|model| !model.trim().is_empty() && model.len() <= 128 && !model.chars().any(char::is_control))
                         {

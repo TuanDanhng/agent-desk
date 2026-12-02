@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { api } from './lib/api';
-  import type { State, Event, Health, CliStatus, Engine, Models, Settings, Review, Task, Provider, ProviderRuntime } from './lib/types';
+  import type { State, Event, Health, CliStatus, Engine, Models, Settings, Review, Task, Provider, ProviderRuntime, QuotaWindow } from './lib/types';
   import { appendMessages, draftWriter, isSendShortcut, canManageCredentials, canMigrateCredentials, engineReady, needsCliSetup, validModel, modelForEngine, validProviderEndpoint } from './lib/logic.mjs';
   import Markdown from './Markdown.svelte';
+  import Quota from './Quota.svelte';
   import { themes, getSavedTheme, setTheme } from './lib/themes';
 
   let theme = getSavedTheme();
@@ -54,6 +55,7 @@
   let config: HTMLDetailsElement;
   const engineLabels: Record<Engine, string> = { cli: 'Claude CLI', claude: 'Claude SDK', agy: 'Antigravity', codex: 'Codex', provider: 'Custom provider', demo: 'Demo' };
   $: providerLabel = engine === 'provider' ? selectedProvider?.name ?? 'Custom provider' : engineLabels[engine];
+  let quotaReports: Record<string, QuotaWindow[]> = {};
   let reportedModels: Record<string, string> = {};
   $: matchesLastRun = session?.engine_mode === engine && (session.model ?? '') === model && (session.effort ?? '') === effort && (engine !== 'provider' || session.provider_id === providerId);
   $: actualModel = matchesLastRun ? reportedModels[selected] : undefined;
@@ -315,7 +317,11 @@
         for (const event of batch) {
           if (event.id <= after) continue;
           if (event.kind === 'approval_resolved') decisions[id + ':' + event.payload.request_id] = Boolean(event.payload.allow);
-          if (event.kind === 'user') delete reportedModels[id];
+          if (event.kind === 'user') {
+            delete reportedModels[id];
+            delete quotaReports[id];
+          }
+          if (event.kind === 'quota') quotaReports[id] = event.payload.windows;
           if (event.kind === 'system' && typeof event.payload.model === 'string') reportedModels[id] = event.payload.model;
         }
         cursors.set(id, appendMessages(current, batch, after));
@@ -473,7 +479,7 @@
             {#if !timeline.length}<div class="conversation-empty"><div class="empty-symbol">↗</div><h2>A clear space to build.</h2><p>Describe the next step. Review tool requests<br />and changes before moving forward.</p></div>{/if}
             {#each timeline as item (item.id)}
               {#if item.kind === 'text' || item.kind === 'user'}
-                <article class="message" class:user={item.kind === 'user'}><div class="message-label"><span class="avatar">{item.kind === 'user' ? 'Y' : 'a'}</span>{item.kind === 'user' ? 'You' : 'Agent'}</div>{#if item.kind === 'user'}<div class="user-text">{String(item.payload.text ?? '')}</div>{:else}<Markdown text={String(item.payload.text ?? '')} />{/if}</article>
+                <article class="message" class:user={item.kind === 'user'}><div class="message-label">{#if item.kind === 'text'}<img class="avatar agent-avatar" src="/logo.svg" alt="" />{/if}{item.kind === 'user' ? 'You' : 'Agent'}</div>{#if item.kind === 'user'}<div class="user-text">{String(item.payload.text ?? '')}</div>{:else}<Markdown text={String(item.payload.text ?? '')} />{/if}</article>
               {:else if item.kind === 'permission'}
                 {@const requestId = String(item.payload.request_id)}
                 {@const decision = decisions[selected + ':' + requestId] ?? resolved[selected + ':' + requestId]}
@@ -526,7 +532,7 @@
                   </section>
                 {/if}
               </details>
-              <div class="send-actions"><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready || !!modelError}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div>
+              <div class="send-actions"><Quota {engine} windows={matchesLastRun ? quotaReports[selected] ?? [] : []} /><small>Ctrl + Enter</small>{#if active}<button type="button" class="stop" disabled={busy} onclick={stop}>Stop</button>{:else}<button class="primary" type="submit" disabled={busy || !(drafts[selected] ?? '').trim() || !ready || !!modelError}>{busy ? 'Sending…' : 'Send ↑'}</button>{/if}</div>
             </div>
             {#if configOpen && engine === 'agy' && agy?.installed}<small class="engine-hint">AGY is installed; authentication is unknown. Sending is enabled. If login is needed, run <code>agy</code> in your own terminal and complete its official login flow, then recheck Settings.</small>{/if}
             {#if !ready}<small class="engine-hint">{engine === 'cli' ? 'Local CLI needs installation or terminal login.' : engine === 'agy' ? 'AGY needs installation on the backend machine.' : engine === 'codex' ? 'Codex needs installation or terminal login: codex login.' : engine === 'provider' ? 'Select a configured profile and install its corresponding CLI.' : 'Optional API / SDK mode needs configuration.'} <button type="button" class="quiet" onclick={() => { void openSettings(); }}>Open settings</button> Or select Demo for a simulation.</small>{:else if configOpen && engine === 'cli' && cli?.authenticated === null}<small class="engine-hint">CLI authentication could not be verified. Sending is enabled; the CLI will decide whether login is required. Recheck in Settings.</small>{/if}

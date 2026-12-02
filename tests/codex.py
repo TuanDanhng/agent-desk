@@ -19,6 +19,7 @@ if 'app-server' in sys.argv:
  for line in sys.stdin:
   request=json.loads(line)
   if request['method']=='initialize': result={}
+  elif request['method']=='account/rateLimits/read': result={'rateLimits':{'primary':{'usedPercent':24,'windowDurationMins':300,'resetsAt':1890000000},'secondary':{'usedPercent':0,'windowDurationMins':10080}}}
   elif request['method']=='model/list': result={'data':[{'model':'test-model','displayName':'Test model','supportedReasoningEfforts':[{'reasoningEffort':'high'}],'defaultReasoningEffort':'high'}],'nextCursor':None}
   else: continue
   print(json.dumps({'id':request['id'],'result':result}),flush=True)
@@ -47,6 +48,10 @@ class CodexTest(unittest.TestCase):
      with urllib.request.urlopen(req,timeout=15) as response:return json.load(response)
     self.assertTrue(api('codex/status')['installed'])
     self.assertTrue(api('codex/status')['authenticated'])
+    self.assertEqual(api('codex/quota'), [
+     {'label':'5-hour window','remaining':76,'resets_at':1890000000},
+     {'label':'Weekly window','remaining':100,'resets_at':None},
+    ])
     p=api('projects','POST',{'path':directory});s=api('tasks','POST',{'project_id':p['id'],'title':'Codex'})['session']['id']
     for index in range(2):
      api(f'sessions/{s}/send','POST',{'prompt':'Hello '+str(index),'engine':'codex','model':'test-model','effort':'high'})

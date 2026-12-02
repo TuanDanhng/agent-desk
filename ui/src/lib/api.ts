@@ -1,4 +1,4 @@
-import type { State, Health, CliStatus, Engine, Models, Settings, Event, Review, Project, Task, Session, Provider, ProviderInput, Providers } from './types';
+import type { State, Health, CliStatus, Engine, Models, Settings, Event, Review, Project, Task, Session, Provider, ProviderInput, Providers, QuotaWindow } from './types';
 import { sendPayload } from './logic.mjs';
 
 declare global { interface Window { __AGENT_DESK_API__?: string } }
@@ -46,6 +46,7 @@ export const api = {
   cliStatus: () => request<CliStatus>('/cli/status'),
   agyStatus: () => request<CliStatus>('/agy/status'),
   codexStatus: () => request<CliStatus>('/codex/status'),
+  codexQuota: () => request<QuotaWindow[]>('/codex/quota'),
   providers: () => request<Providers>('/providers'),
   saveProvider: (profile: ProviderInput) => request<Provider>('/providers', 'POST', profile),
   deleteProvider: (id: string) => request<{ ok: true }>('/providers/' + encodeURIComponent(id), 'DELETE'),

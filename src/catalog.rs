@@ -116,7 +116,17 @@ fn agy_entries(raw: &Value) -> Value {
 }
 
 async fn codex_models() -> Result<Value, String> {
-    let generic = "Could not discover Codex models; verify your CLI version and login";
+    codex_account(false).await
+}
+
+pub async fn codex_quota() -> Result<Value, String> {
+    codex_account(true)
+        .await
+        .map(|result| quota_windows(&result))
+}
+
+async fn codex_account(quota: bool) -> Result<Value, String> {
+    let generic = "Codex could not report account data; verify your CLI version and login";
     let mut child = Command::new(super::codex::discover()?)
         .args(["app-server", "--stdio"])
         .stdin(Stdio::piped())
@@ -130,6 +140,9 @@ async fn codex_models() -> Result<Value, String> {
     let result = timeout(Duration::from_secs(8), async {
         rpc(&mut input, &mut output, 1, "initialize", json!({"clientInfo":{"name":"agent-desk","title":"Agent Desk","version":env!("CARGO_PKG_VERSION")}})).await?;
         input.write_all(b"{\"method\":\"initialized\"}\n").await.ok()?;
+        if quota {
+            return rpc(&mut input, &mut output, 2, "account/rateLimits/read", json!({})).await;
+        }
         let mut cursor = Value::Null;
         let mut models = Vec::new();
         for id in 2..12 {
@@ -142,6 +155,47 @@ async fn codex_models() -> Result<Value, String> {
     }).await;
     let _ = child.kill().await;
     result.ok().flatten().ok_or_else(|| generic.into())
+}
+
+fn quota_windows(result: &Value) -> Value {
+    let limits = &result["rateLimits"];
+    let windows: Vec<_> = [
+        ("primary", "Primary window"),
+        ("secondary", "Secondary window"),
+    ]
+    .into_iter()
+    .filter_map(|(key, fallback)| {
+        let window = &limits[key];
+        let used = window["usedPercent"].as_f64()?;
+        if !(0.0..=100.0).contains(&used) {
+            return None;
+        }
+        let label = match window["windowDurationMins"].as_u64() {
+            Some(300) => "5-hour window".to_owned(),
+            Some(10080) => "Weekly window".to_owned(),
+            Some(minutes) if minutes > 0 => format!("{minutes}-minute window"),
+            _ => fallback.to_owned(),
+        };
+        Some(json!({"label":label,"remaining":100.0-used,"resets_at":window["resetsAt"].as_i64()}))
+    })
+    .collect();
+    json!(windows)
+}
+
+pub fn claude_quota(message: &Value) -> Option<Value> {
+    let limits = message["usage_report"]["rate_limits"]["limits"].as_array()?;
+    let windows: Vec<_> = limits.iter().take(24).filter_map(|row| {
+        let used = row["percent"].as_f64()?;
+        if !(0.0..=100.0).contains(&used) { return None; }
+        let label = match row["kind"].as_str()? {
+            "session" => "Session window",
+            "weekly_all" => "Weekly window",
+            "weekly_scoped" => row["scope"]["model"]["display_name"].as_str().or_else(||row["scope"]["surface"]["display_name"].as_str()).filter(|name|name.len() <= 100 && !name.chars().any(char::is_control)).unwrap_or("Scoped weekly window"),
+            _ => return None,
+        };
+        Some(json!({"label":label,"remaining":100.0-used,"resets_at":row["resets_at"].as_str().filter(|date|date.len() <= 40)}))
+    }).collect();
+    Some(json!(windows))
 }
 
 async fn rpc(
@@ -201,6 +255,22 @@ fn codex_entry(entry: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_quota_only_uses_reported_percentage_windows() {
+        assert_eq!(claude_quota(&json!({"usage":{"input_tokens":10}})), None);
+        assert_eq!(
+            claude_quota(&json!({"usage_report":{"rate_limits":{"limits":[
+                {"kind":"session","percent":23.5,"resets_at":"2027-01-01T00:00:00Z"},
+                {"kind":"weekly_all","percent":120},
+                {"kind":"overage","percent":50}
+            ]}}})),
+            Some(json!([
+                {"label":"Session window","remaining":76.5,"resets_at":"2027-01-01T00:00:00Z"}
+            ]))
+        );
+    }
+
     #[tokio::test]
     async fn respects_model_capabilities() {
         assert!(

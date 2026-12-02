@@ -1,3 +1,4 @@
+export interface QuotaWindow { label: string; remaining: number; resets_at: string | number | null }
 export interface Project { id: string; name: string; path: string }
 export interface Task { id: string; project_id: string; title: string; status: 'todo' | 'in_progress' | 'review' | 'done' }
 export interface Session { id: string; task_id: string; status: 'idle' | 'running' | 'waiting_approval' | 'interrupted' | 'failed'; engine_session_id: string | null; draft: string; created_at: string; engine_mode?: Engine; model?: string | null; effort?: string | null; provider_id?: string | null }

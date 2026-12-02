@@ -35,8 +35,32 @@
   padding: 12px 16px; border: 1px solid var(--line); border-radius: 15px 15px 4px 15px;
   background: var(--raised);
 }
-.message.user .message-label { color: var(--muted); }
-.message.user .avatar { display: none; }
+.timeline > :is(.message, .tool-event, .permission-card) { max-width: min(100%, 48rem); }
+.timeline > .message:not(.user) { margin-inline-end: auto; width: 100%; }
+.timeline > .message.user { max-width: min(82%, 42rem); }
+.message.user .message-label { color: var(--muted); justify-content: flex-end; }
+.message-label .agent-avatar { object-fit: contain; padding: 2px; }
+.quota { position: relative; flex: none; }
+.quota summary {
+  display: flex; align-items: center; gap: 4px; cursor: pointer; list-style: none;
+  min-height: 36px; padding: 4px 7px; border: 1px solid var(--line); border-radius: 8px;
+  color: var(--text); font-size: .75rem; font-variant-numeric: tabular-nums;
+}
+.quota summary::-webkit-details-marker { display: none; }
+.quota summary:hover, .quota[open] summary { background: var(--raised); }
+.quota-track { stroke: var(--line); }
+.quota-fill { stroke: currentColor; }
+.quota-panel {
+  position: absolute; inset-inline-end: -2rem; bottom: calc(100% + 10px); z-index: 6;
+  width: min(16rem, calc(100vw - 3rem)); max-height: 45vh; overflow: auto;
+  padding: 12px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel); box-shadow: var(--shadow); font-size: .8125rem;
+}
+.quota-panel :is(p, ul) { margin: 8px 0; }
+.quota-panel ul { list-style: none; padding: 0; }
+.quota-panel li { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; padding: 6px 0; }
+.quota-panel small, .send-actions .quota-panel small { display: block; grid-column: 1 / -1; color: var(--muted); }
+@media (forced-colors: active) { .quota-track { stroke: GrayText; } .quota-fill { stroke: CanvasText; } }
 .message.user .user-text { white-space: pre-wrap; }
 @media (max-width: 600px) {
   .run-panel { width: min(28rem, calc(100vw - 3.5rem)); }
